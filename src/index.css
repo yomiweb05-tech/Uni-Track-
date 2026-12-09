@@ -2,7 +2,7 @@
 @import "./styles.css";
 
 :root {
-  font-family: 'Segoe UI', sans-serif;
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
   color: #242435;
   background: #f7f7fa;
   font-synthesis: none;
@@ -14,9 +14,12 @@
 }
 
 * { box-sizing: border-box; }
-body { margin: 0; min-width: 360px; min-height: 100vh; }
+html { font-size: 16px; -webkit-text-size-adjust: 100%; }
+body { margin: 0; min-width: 0; min-height: 100vh; overflow-x: hidden; }
 button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
+img, svg { max-width: 100%; }
 
 .login-student-image { display: none; }
 .login-art { background: linear-gradient(145deg, #594cb1df 0%, #7462d3d9 55%, #8b7ae3eb 100%), url("/student.jpg") center/cover no-repeat; }
+

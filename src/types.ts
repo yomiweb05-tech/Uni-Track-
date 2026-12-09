@@ -3,6 +3,7 @@ export type UserRole =
   | 'departmental_admin'
   | 'inventory_officer'
   | 'staff_member'
+  | 'student'
   | 'auditor'
 
 export type AssetStatus =
@@ -75,6 +76,9 @@ export type Asset = {
   warrantyExpiry: string | null
   serialNumber: string | null
   notes: string
+  dueDate: string | null
+  lastAuditedAt: string | null
+  lastAuditedBy: string | null
   createdBy: string
   createdAt: string
   updatedAt: string
@@ -93,6 +97,7 @@ export type InventoryItem = {
   minimumQuantity: number
   unit: string
   unitCost: number | null
+  supplier: string
   isLowStock: boolean
   createdBy: string
   createdAt: string
@@ -143,15 +148,28 @@ export type ActivityRecord = {
   createdAt: string
 }
 
+export type CustodianSummary = {
+  uid: string
+  name: string
+  activeLoans: number
+  overdueLoans: number
+  missingIncidents: number
+  damagedIncidents: number
+  totalEvents: number
+}
+
 export type Dashboard = {
   total_assets: number
   available_assets: number
   assigned_assets: number
   maintenance_assets: number
   damaged_assets: number
+  missing_assets: number
   disposed_assets: number
   total_asset_value: number
   expiring_warranties: number
+  overdue_assets: number
+  audited_assets: number
   inventory_items: number
   low_stock_items: number
   total_stock_value: number

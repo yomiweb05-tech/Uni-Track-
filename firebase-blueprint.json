@@ -9,7 +9,7 @@
         "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "role": {
           "type": "string",
-          "enum": ["super_admin", "departmental_admin", "inventory_officer", "staff_member", "auditor"]
+          "enum": ["super_admin", "departmental_admin", "inventory_officer", "staff_member", "student", "auditor"]
         },
         "departmentId": { "type": "string", "maxLength": 64 },
         "departmentName": { "type": "string", "maxLength": 120 },
@@ -90,6 +90,9 @@
         "warrantyExpiry": { "type": "string", "maxLength": 32 },
         "serialNumber": { "type": "string", "maxLength": 120 },
         "notes": { "type": "string", "maxLength": 2000 },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "lastAuditedAt": { "type": "string", "maxLength": 32 },
+        "lastAuditedBy": { "type": "string", "maxLength": 120 },
         "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -126,6 +129,7 @@
         "minimumQuantity": { "type": "integer" },
         "unit": { "type": "string", "minLength": 1, "maxLength": 32 },
         "unitCost": { "type": "number" },
+        "supplier": { "type": "string", "maxLength": 120 },
         "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

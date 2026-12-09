@@ -41,8 +41,8 @@ export default function DashboardCharts({ data }: { data: Dashboard | null }) {
                     data={statusData}
                     dataKey="value"
                     nameKey="name"
-                    innerRadius={66}
-                    outerRadius={90}
+                    innerRadius="64%"
+                    outerRadius="88%"
                     paddingAngle={3}
                     stroke="none"
                   >
@@ -83,7 +83,7 @@ export default function DashboardCharts({ data }: { data: Dashboard | null }) {
         {categoryData.length ? (
           <div className="area-chart">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={categoryData} margin={{ top: 10, right: 12, left: -18, bottom: 0 }}>
+              <AreaChart data={categoryData} margin={{ top: 10, right: 12, left: -14, bottom: 0 }}>
                 <defs>
                   <linearGradient id="stockFill" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="0%" stopColor="#7664dd" stopOpacity={0.2} />
@@ -91,8 +91,8 @@ export default function DashboardCharts({ data }: { data: Dashboard | null }) {
                   </linearGradient>
                 </defs>
                 <CartesianGrid stroke="#f0eff4" vertical={false} />
-                <XAxis dataKey="name" tickLine={false} axisLine={false} tick={{ fill: '#9694a3', fontSize: 11 }} />
-                <YAxis tickLine={false} axisLine={false} tick={{ fill: '#9694a3', fontSize: 11 }} />
+                <XAxis dataKey="name" tickLine={false} axisLine={false} tick={{ fill: '#9694a3', fontSize: 12 }} />
+                <YAxis tickLine={false} axisLine={false} tick={{ fill: '#9694a3', fontSize: 12 }} />
                 <Tooltip />
                 <Area type="monotone" dataKey="value" stroke="#7664dd" strokeWidth={2.5} fill="url(#stockFill)" />
               </AreaChart>

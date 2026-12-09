@@ -1,43 +1,68 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import type { User as FirebaseUser } from 'firebase/auth'
-import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth'
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+} from 'firebase/auth'
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore'
 import {
   Activity,
+  AlertTriangle,
   Archive,
   ArrowDownRight,
+  ArrowLeftRight,
   ArrowUpRight,
   Bell,
   Boxes,
   Building2,
   Check,
+  ClipboardCheck,
   ClipboardList,
+  Database,
+  FileBarChart2,
+  GraduationCap,
   LayoutDashboard,
   LogOut,
   MapPin,
   PackagePlus,
   Plus,
   Printer,
+  QrCode,
   Search,
   ShieldCheck,
-  Sparkles,
   Tag,
+  Upload,
+  Wrench,
   X,
 } from 'lucide-react'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { useForm } from 'react-hook-form'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { z } from 'zod'
+import { AssetCustodyModal } from './components/AssetCustodyModal'
+import type { CustodyMode } from './components/AssetCustodyModal'
 import { AssetDetailModal } from './components/AssetDetailModal'
 import { AssetTagPrintModal } from './components/AssetTagPrintModal'
-import { getWarrantyState } from './utils/warranty'
+import { BulkImportModal } from './components/BulkImportModal'
+import { CustodyReceiptModal } from './components/CustodyReceiptModal'
+import { MaintenanceLossPage } from './components/MaintenanceLossPage'
+import { QuickScanModal } from './components/QuickScanModal'
+import { ReportsPage } from './components/ReportsPage'
+import { RoomAuditModal } from './components/RoomAuditModal'
+import { StockReconcileModal } from './components/StockReconcileModal'
+import { StudentPortalPage } from './components/StudentPortalPage'
+import { getDueState, getWarrantyState } from './utils/warranty'
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase'
 import {
+  ADMIN_EMAIL,
   adminUpdateUserAccount,
   adjustInventoryStock,
   BOOTSTRAPPED_ADMIN_EMAILS,
   checkIsBootstrapSeeded,
+  checkIsLasuSeeded,
   createAsset,
   createCategory,
   createDepartment,
@@ -53,9 +78,11 @@ import {
   loadUserProfile,
   reviewRequest,
   saveOnboardingProfile,
+  scrapeAndSeedOnlineUniversityAssets,
   submitRequest,
   toIsoString,
 } from './firestoreService'
+import type { OnlineScrapeSummary } from './firestoreService'
 import type {
   ActivityRecord,
   Asset,
@@ -65,6 +92,7 @@ import type {
   DirectoryUser,
   InventoryItem,
   Location,
+  RequestKind,
   RequestRecord,
   StockTransaction,
   User,
@@ -99,6 +127,7 @@ const inventorySchema = z.object({
   minimumQuantity: z.coerce.number().int().min(0),
   unit: z.string().min(1, 'Enter a unit').max(32),
   unitCost: z.union([z.coerce.number().min(0), z.literal('')]).optional(),
+  supplier: z.string().max(120).optional(),
 })
 type InventoryForm = z.input<typeof inventorySchema>
 
@@ -107,27 +136,55 @@ const roleLabels: Record<string, string> = {
   departmental_admin: 'Department administrator',
   inventory_officer: 'Inventory officer',
   staff_member: 'Staff member',
+  student: 'Student',
   auditor: 'Read-only auditor',
 }
 
 const routeLabels: Record<string, string> = {
   '/': 'Overview',
+  '/student': 'Student portal',
   '/assets': 'Assets',
   '/inventory': 'Inventory',
   '/requests': 'Requests',
+  '/maintenance': 'Maintenance & Loss',
   '/locations': 'Locations & Units',
+  '/reports': 'Reports & Audits',
   '/activity': 'Activity log',
   '/admin': 'Admin panel',
 }
 
 const routePaths: Record<string, string> = {
   Overview: '/',
+  'Student portal': '/student',
   Assets: '/assets',
   Inventory: '/inventory',
   Requests: '/requests',
+  'Maintenance & Loss': '/maintenance',
   'Locations & Units': '/locations',
+  'Reports & Audits': '/reports',
   'Activity log': '/activity',
   'Admin panel': '/admin',
+}
+
+const PORTAL_INTENT_KEY = 'unitrack.portal_intent'
+
+const STARTER_DEPARTMENT_CHOICES: Department[] = [
+  { id: 'computer_science', name: 'LASU Computing & Information Technology', code: 'CSC' },
+  { id: 'dict_ict', name: 'LASU Directorate of ICT & CBT Centre', code: 'DICT' },
+  { id: 'engineering', name: 'LASU Faculty of Engineering (Epe)', code: 'ENG' },
+  { id: 'agriculture', name: 'LASU School of Agriculture (Epe)', code: 'AGR' },
+  { id: 'natural_sciences', name: 'LASU Faculty of Science (Ojo)', code: 'SCI' },
+  { id: 'aceitse_stem', name: 'LASU ACEITSE STEM Excellence Centre', code: 'STEM' },
+  { id: 'mass_communication', name: 'LASU School of Communication', code: 'SOC' },
+  { id: 'law_faculty', name: 'LASU Faculty of Law & T.O. Elias Library', code: 'LAW' },
+  { id: 'library_services', name: 'Fatiu Ademola Akesode Library', code: 'LIB' },
+  { id: 'lasucom_medicine', name: 'LASU College of Medicine (LASUCOM Ikeja)', code: 'MED' },
+  { id: 'administration', name: 'LASU Senate & Registry (Ojo)', code: 'ADM' },
+]
+
+interface PendingStudentDraft {
+  fullName: string
+  departmentId: string
 }
 
 function App() {
@@ -135,6 +192,9 @@ function App() {
   const [user, setUser] = useState<User | null>(null)
   const [needsOnboarding, setNeedsOnboarding] = useState(false)
   const [authLoading, setAuthLoading] = useState(true)
+  const [authGateError, setAuthGateError] = useState('')
+  const [onboardingDraft, setOnboardingDraft] = useState<PendingStudentDraft | null>(null)
+  const pendingDraftRef = useRef<PendingStudentDraft | null>(null)
 
   const syncSignedInUser = useCallback(async (nextFbUser: FirebaseUser | null) => {
     setFbUser(nextFbUser)
@@ -145,11 +205,54 @@ function App() {
       return
     }
     try {
-      const emailLower = (nextFbUser.email || '').toLowerCase()
-      if (BOOTSTRAPPED_ADMIN_EMAILS.includes(emailLower) && nextFbUser.emailVerified) {
+      const intent = sessionStorage.getItem(PORTAL_INTENT_KEY) as 'student' | 'admin' | null
+      const emailLower = (nextFbUser.email || '').trim().toLowerCase()
+      const isBootstrapped = emailLower === ADMIN_EMAIL
+      if (isBootstrapped) {
         await ensureAdminDocForBootstrappedUser(nextFbUser.uid)
       }
-      const profile = await loadUserProfile(nextFbUser)
+      let profile = await loadUserProfile(nextFbUser)
+
+      if (intent === 'admin') {
+        if (!isBootstrapped) {
+          sessionStorage.removeItem(PORTAL_INTENT_KEY)
+          await signOut(auth)
+          setAuthGateError(
+            `Access denied. Only the designated administrator (${ADMIN_EMAIL}) can access the Admin panel.`,
+          )
+          setUser(null)
+          setNeedsOnboarding(false)
+          return
+        }
+        if (!profile) {
+          profile = await saveOnboardingProfile(
+            nextFbUser,
+            nextFbUser.displayName || 'System Administrator',
+            null,
+            'staff_member',
+          )
+        }
+      }
+
+      if (!profile && pendingDraftRef.current) {
+        const draft = pendingDraftRef.current
+        pendingDraftRef.current = null
+        try {
+          const liveDepts = await fetchDepartments()
+          const matchedDept = liveDepts.find((d) => d.id === draft.departmentId) ?? null
+          if (matchedDept || isBootstrapped) {
+            profile = await saveOnboardingProfile(nextFbUser, draft.fullName, matchedDept, 'student')
+          } else {
+            setOnboardingDraft(draft)
+          }
+        } catch {
+          setOnboardingDraft(draft)
+        }
+      } else {
+        pendingDraftRef.current = null
+      }
+
+      setAuthGateError('')
       if (!profile) {
         setUser(null)
         setNeedsOnboarding(true)
@@ -172,11 +275,37 @@ function App() {
     return unsubscribe
   }, [syncSignedInUser])
 
-  async function handleGoogleSignIn() {
-    await signInWithPopup(auth, googleProvider)
+  async function handleStudentPortalSignIn(studentDraft?: PendingStudentDraft) {
+    setAuthGateError('')
+    sessionStorage.setItem(PORTAL_INTENT_KEY, 'student')
+    pendingDraftRef.current = studentDraft ?? null
+    try {
+      await signInWithPopup(auth, googleProvider)
+    } catch (err) {
+      pendingDraftRef.current = null
+      throw err
+    }
+  }
+
+  async function handleAdminEmailSignIn(email: string, password: string) {
+    setAuthGateError('')
+    const cleanEmail = email.trim().toLowerCase()
+    if (cleanEmail !== ADMIN_EMAIL) {
+      throw new Error(`Access denied. Only ${ADMIN_EMAIL} is authorized to sign in to the Admin panel.`)
+    }
+    sessionStorage.setItem(PORTAL_INTENT_KEY, 'admin')
+    pendingDraftRef.current = null
+    try {
+      await signInWithEmailAndPassword(auth, cleanEmail, password)
+    } catch (err) {
+      sessionStorage.removeItem(PORTAL_INTENT_KEY)
+      throw err
+    }
   }
 
   async function handleSignOut() {
+    sessionStorage.removeItem(PORTAL_INTENT_KEY)
+    setOnboardingDraft(null)
     await signOut(auth)
   }
 
@@ -190,14 +319,23 @@ function App() {
   }
 
   if (!fbUser) {
-    return <LoginPage onGoogleSignIn={handleGoogleSignIn} />
+    return (
+      <LoginPage
+        externalError={authGateError}
+        onClearExternalError={() => setAuthGateError('')}
+        onStudentSignIn={handleStudentPortalSignIn}
+        onAdminSignIn={handleAdminEmailSignIn}
+      />
+    )
   }
 
   if (needsOnboarding || !user) {
     return (
       <OnboardingPage
         fbUser={fbUser}
+        initialDraft={onboardingDraft}
         onCompleted={(createdUser) => {
+          setOnboardingDraft(null)
           setUser(createdUser)
           setNeedsOnboarding(false)
         }}
@@ -227,21 +365,110 @@ function App() {
   return <Workspace user={user} onSignOut={handleSignOut} onRefreshUser={() => void syncSignedInUser(fbUser)} />
 }
 
-function LoginPage({ onGoogleSignIn }: { onGoogleSignIn: () => Promise<void> }) {
+function LoginPage({
+  externalError,
+  onClearExternalError,
+  onStudentSignIn,
+  onAdminSignIn,
+}: {
+  externalError: string
+  onClearExternalError: () => void
+  onStudentSignIn: (studentDraft?: PendingStudentDraft) => Promise<void>
+  onAdminSignIn: (email: string, password: string) => Promise<void>
+}) {
+  const [portal, setPortal] = useState<'student' | 'admin'>('student')
+  const [studentMode, setStudentMode] = useState<'login' | 'register'>('login')
+  const [fullName, setFullName] = useState('')
+  const [departmentId, setDepartmentId] = useState(STARTER_DEPARTMENT_CHOICES[0].id)
+  const [adminEmail, setAdminEmail] = useState('')
+  const [adminPassword, setAdminPassword] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
-  async function handleSignIn() {
+  const displayError = error || externalError
+
+  function switchPortal(next: 'student' | 'admin') {
+    setPortal(next)
     setError('')
+    onClearExternalError()
+  }
+
+  function switchStudentMode(next: 'login' | 'register') {
+    setStudentMode(next)
+    setError('')
+    onClearExternalError()
+  }
+
+  async function handleStudentSignIn() {
+    setError('')
+    onClearExternalError()
     setBusy(true)
     try {
-      await onGoogleSignIn()
+      await onStudentSignIn()
     } catch (err) {
       const msg = err instanceof Error ? err.message : ''
       if (msg.includes('popup-closed-by-user')) {
         setError('Sign-in was cancelled before completion.')
       } else {
         setError('Unable to sign in with Google right now. Please allow popups and try again.')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleStudentCreate(event: FormEvent) {
+    event.preventDefault()
+    setError('')
+    onClearExternalError()
+    if (fullName.trim().length < 2) {
+      setError('Enter your full name to create a student account.')
+      return
+    }
+    setBusy(true)
+    try {
+      await onStudentSignIn({
+        fullName: fullName.trim(),
+        departmentId,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : ''
+      if (msg.includes('popup-closed-by-user')) {
+        setError('Account creation was cancelled before completion.')
+      } else {
+        setError('Unable to create your student account right now. Please allow popups and try again.')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleAdminSubmit(event: FormEvent) {
+    event.preventDefault()
+    setError('')
+    onClearExternalError()
+    setBusy(true)
+    try {
+      await onAdminSignIn(adminEmail, adminPassword)
+    } catch (err) {
+      const code = (err as { code?: string })?.code || ''
+      const msg = err instanceof Error ? err.message : ''
+      if (code === 'auth/operation-not-allowed') {
+        setError(
+          'Email/Password sign-in is not enabled in Firebase Authentication yet. Enable Email/Password under Authentication → Sign-in method and add the admin user in the Firebase Console.',
+        )
+      } else if (
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/user-not-found'
+      ) {
+        setError(
+          'Invalid email or password. Ensure the designated administrator account has been added under Email/Password in Firebase Authentication.',
+        )
+      } else if (code === 'auth/too-many-requests') {
+        setError('Too many failed sign-in attempts. Please wait a moment and try again.')
+      } else {
+        setError(msg || 'Unable to verify administrator credentials.')
       }
     } finally {
       setBusy(false)
@@ -258,57 +485,240 @@ function LoginPage({ onGoogleSignIn }: { onGoogleSignIn: () => Promise<void> }) 
           <span>unitrack</span>
         </div>
         <div className="login-message">
-          <div className="eyebrow">DEPARTMENTAL ASSET MANAGEMENT</div>
-          <h1>Everything in its right place.</h1>
+          <div className="eyebrow">
+            {portal === 'student'
+              ? 'LAGOS STATE UNIVERSITY · STUDENT PORTAL'
+              : 'LAGOS STATE UNIVERSITY · ADMIN CONSOLE'}
+          </div>
+          <h1>
+            {portal === 'student'
+              ? 'Borrow LASU lab gear and track activity.'
+              : 'LASU departmental assets in one place.'}
+          </h1>
           <p>
-            One accountable system for university equipment custody, consumable reorder thresholds,
-            maintenance workflows, and audit-ready stock ledgers.
+            {portal === 'student'
+              ? 'View equipment assigned to you across Ojo and Epe campuses, submit checkout or return requests, browse available lab supplies, and follow department activity.'
+              : 'One accountable system for LASU equipment custody, consumable reorder thresholds, approval queues, and audit-ready stock ledgers.'}
           </p>
-          <img src="/student.jpg" alt="University lab member" className="login-student-image" />
+          <img
+            src="/student.jpg"
+            alt="University student using department equipment"
+            className="login-student-image"
+            referrerPolicy="no-referrer"
+          />
         </div>
         <div className="art-footer">
           <span className="art-grid" />
           <span>Built for departmental accountability.</span>
         </div>
       </div>
+
       <section className="login-panel">
         <div className="login-card">
-          <span className="eyebrow">WELCOME BACK</span>
-          <h2>Sign in to UniTrack</h2>
-          <p className="muted">
-            Sign in with your university Google account to access your department inventory and asset requests.
-          </p>
-
-          <div className="login-highlights">
-            <div>
-              <Tag size={14} />
-              <span>Track asset custody, warranties, and printable barcode tags</span>
-            </div>
-            <div>
-              <Boxes size={14} />
-              <span>Monitor low-stock alerts and immutable stock ledgers</span>
-            </div>
-            <div>
-              <ClipboardList size={14} />
-              <span>Approve equipment checkouts, returns, and maintenance</span>
-            </div>
+          <div className="portal-switcher" role="tablist" aria-label="Select sign-in portal">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={portal === 'student'}
+              className={`portal-tab ${portal === 'student' ? 'portal-tab-active' : ''}`}
+              onClick={() => switchPortal('student')}
+            >
+              <GraduationCap size={15} />
+              <span>Student Portal</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={portal === 'admin'}
+              className={`portal-tab ${portal === 'admin' ? 'portal-tab-active' : ''}`}
+              onClick={() => switchPortal('admin')}
+            >
+              <ShieldCheck size={15} />
+              <span>Admin Login</span>
+            </button>
           </div>
 
-          {error && (
-            <div className="form-error" role="alert" style={{ marginBottom: '14px' }}>
-              {error}
-            </div>
-          )}
+          {portal === 'student' ? (
+            <>
+              <span className="eyebrow">STUDENT ACCESS</span>
+              <h2>{studentMode === 'login' ? 'Student sign in' : 'Create student account'}</h2>
+              <p className="muted">
+                {studentMode === 'login'
+                  ? 'Sign in to check your borrowed gear, follow request approvals, and view department activity.'
+                  : 'Register your student profile to request department equipment and track lab activities.'}
+              </p>
 
-          <button
-            type="button"
-            className="button button-primary button-wide"
-            disabled={busy}
-            onClick={() => void handleSignIn()}
-          >
-            {busy ? 'Connecting…' : 'Continue with Google'}
-            <ArrowUpRight size={17} />
-          </button>
+              <div className="login-subtabs" role="tablist" aria-label="Student authentication mode">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={studentMode === 'login'}
+                  className={`login-subtab ${studentMode === 'login' ? 'login-subtab-active' : ''}`}
+                  onClick={() => switchStudentMode('login')}
+                >
+                  Student sign in
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={studentMode === 'register'}
+                  className={`login-subtab ${studentMode === 'register' ? 'login-subtab-active' : ''}`}
+                  onClick={() => switchStudentMode('register')}
+                >
+                  Create an account
+                </button>
+              </div>
+
+              {displayError && (
+                <div className="form-error" role="alert" style={{ marginTop: '14px' }}>
+                  {displayError}
+                </div>
+              )}
+
+              {studentMode === 'login' ? (
+                <>
+                  <div className="login-highlights">
+                    <div>
+                      <GraduationCap size={14} />
+                      <span>Track equipment checked out in your name and return dates</span>
+                    </div>
+                    <div>
+                      <ClipboardList size={14} />
+                      <span>Browse available lab equipment and submit checkout requests</span>
+                    </div>
+                    <div>
+                      <Activity size={14} />
+                      <span>Monitor live checkouts, stock updates, and room audits</span>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="button button-primary button-wide"
+                    disabled={busy}
+                    onClick={() => void handleStudentSignIn()}
+                  >
+                    {busy ? 'Signing in…' : 'Sign in as Student with Google'}
+                    <ArrowUpRight size={17} />
+                  </button>
+
+                  <div className="login-footer-switch">
+                    New to your department?{' '}
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => switchStudentMode('register')}
+                    >
+                      Create student account
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <form className="login-form" onSubmit={handleStudentCreate}>
+                  <label>
+                    Full name
+                    <input
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      placeholder="e.g. Alex Rivera"
+                      required
+                      minLength={2}
+                    />
+                  </label>
+                  <label>
+                    Academic department
+                    <select
+                      value={departmentId}
+                      onChange={(e) => setDepartmentId(e.target.value)}
+                    >
+                      {STARTER_DEPARTMENT_CHOICES.map((dept) => (
+                        <option key={dept.id} value={dept.id}>
+                          {dept.name} ({dept.code})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="submit"
+                    className="button button-primary button-wide"
+                    disabled={busy}
+                  >
+                    {busy ? 'Creating account…' : 'Create student account with Google'}
+                    <ArrowUpRight size={17} />
+                  </button>
+
+                  <div className="login-footer-switch">
+                    Already registered?{' '}
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => switchStudentMode('login')}
+                    >
+                      Student sign in
+                    </button>
+                  </div>
+                </form>
+              )}
+            </>
+          ) : (
+            <>
+              <span className="eyebrow">RESTRICTED ADMINISTRATOR ACCESS</span>
+              <h2>Admin login</h2>
+              <p className="muted">
+                Sign in with the designated administrator email and password to access the Admin panel.
+              </p>
+
+              {displayError && (
+                <div className="form-error" role="alert" style={{ marginTop: '14px' }}>
+                  {displayError}
+                </div>
+              )}
+
+              <form className="login-form" onSubmit={handleAdminSubmit}>
+                <label>
+                  Admin email
+                  <input
+                    type="email"
+                    autoComplete="username"
+                    value={adminEmail}
+                    onChange={(e) => setAdminEmail(e.target.value)}
+                    placeholder="admin@university.edu"
+                    required
+                  />
+                </label>
+                <label>
+                  Password
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    value={adminPassword}
+                    onChange={(e) => setAdminPassword(e.target.value)}
+                    placeholder="Enter admin password"
+                    required
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className="button button-primary button-wide"
+                  disabled={busy}
+                >
+                  {busy ? 'Signing in…' : 'Sign in to Admin Panel'}
+                  <ArrowUpRight size={17} />
+                </button>
+              </form>
+
+              <div className="login-footer-switch">
+                Are you a student?{' '}
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => switchPortal('student')}
+                >
+                  Go to Student Portal login
+                </button>
+              </div>
+            </>
+          )}
 
           <div className="login-note">
             <ShieldCheck size={16} /> Protected multi-department workspace with role-based access
@@ -322,25 +732,28 @@ function LoginPage({ onGoogleSignIn }: { onGoogleSignIn: () => Promise<void> }) 
 
 function OnboardingPage({
   fbUser,
+  initialDraft,
   onCompleted,
   onSignOut,
 }: {
   fbUser: FirebaseUser
+  initialDraft: PendingStudentDraft | null
   onCompleted: (user: User) => void
   onSignOut: () => Promise<void>
 }) {
   const [departments, setDepartments] = useState<Department[]>([])
-  const [fullName, setFullName] = useState(fbUser.displayName || '')
-  const [departmentId, setDepartmentId] = useState('')
+  const [fullName, setFullName] = useState(initialDraft?.fullName || fbUser.displayName || '')
+  const [departmentId, setDepartmentId] = useState(initialDraft?.departmentId || '')
+  const [accountRole, setAccountRole] = useState<'student' | 'staff_member'>('student')
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [seeding, setSeeding] = useState(false)
   const [seeded, setSeeded] = useState(false)
   const [error, setError] = useState('')
 
-  const isBootstrappedAdmin =
-    Boolean(fbUser.emailVerified) &&
-    BOOTSTRAPPED_ADMIN_EMAILS.includes((fbUser.email || '').toLowerCase())
+  const isBootstrappedAdmin = BOOTSTRAPPED_ADMIN_EMAILS.includes(
+    (fbUser.email || '').trim().toLowerCase(),
+  )
 
   useEffect(() => {
     let active = true
@@ -354,7 +767,9 @@ function OnboardingPage({
         setDepartments(depts)
         setSeeded(isSeeded)
         if (depts.length > 0) {
-          setDepartmentId(depts[0].id)
+          setDepartmentId((prev) =>
+            prev && depts.some((d) => d.id === prev) ? prev : depts[0].id,
+          )
         }
       } catch {
         if (active) setError('Could not load university departments.')
@@ -408,7 +823,7 @@ function OnboardingPage({
     setError('')
     try {
       const selectedDept = departments.find((d) => d.id === departmentId) ?? null
-      const profile = await saveOnboardingProfile(fbUser, fullName.trim(), selectedDept)
+      const profile = await saveOnboardingProfile(fbUser, fullName.trim(), selectedDept, accountRole)
       onCompleted(profile)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save your profile.')
@@ -443,7 +858,7 @@ function OnboardingPage({
       <section className="login-panel">
         <div className="login-card">
           <span className="eyebrow">PROFILE SETUP</span>
-          <h2>Complete your profile</h2>
+          <h2>{isBootstrappedAdmin ? 'Complete admin setup' : 'Complete student profile'}</h2>
           <p className="muted">Confirm your display name and department assignment.</p>
 
           {isBootstrappedAdmin && !seeded && !loading && (
@@ -458,7 +873,7 @@ function OnboardingPage({
                 disabled={seeding}
                 onClick={() => void handleInitializeStarter()}
               >
-                <Sparkles size={14} /> {seeding ? 'Seeding…' : 'Initialize'}
+                <Database size={14} /> {seeding ? 'Seeding…' : 'Initialize'}
               </button>
             </div>
           )}
@@ -492,6 +907,18 @@ function OnboardingPage({
                 ))}
               </select>
             </label>
+            {!isBootstrappedAdmin && (
+              <label>
+                Account role
+                <select
+                  value={accountRole}
+                  onChange={(e) => setAccountRole(e.target.value as 'student' | 'staff_member')}
+                >
+                  <option value="student">Student</option>
+                  <option value="staff_member">Staff / Faculty member</option>
+                </select>
+              </label>
+            )}
             {error && (
               <div className="form-error" role="alert">
                 {error}
@@ -544,21 +971,54 @@ function Workspace({
   const [directoryUsers, setDirectoryUsers] = useState<DirectoryUser[]>([])
   const [stockTransactions, setStockTransactions] = useState<StockTransaction[]>([])
   const [bootstrapSeeded, setBootstrapSeeded] = useState(true)
+  const [lasuSeeded, setLasuSeeded] = useState(true)
   const [seeding, setSeeding] = useState(false)
+  const [scrapeSummary, setScrapeSummary] = useState<OnlineScrapeSummary | null>(null)
   const [referenceError, setReferenceError] = useState('')
+  const autoSyncAttemptedRef = useRef(false)
 
   const [assetStatusFilter, setAssetStatusFilter] = useState<string>('all')
   const [inventoryFilter, setInventoryFilter] = useState<'all' | 'low'>('all')
+  const [quickLookup, setQuickLookup] = useState('')
+  const [lookupFocusAsset, setLookupFocusAsset] = useState<Asset | null>(null)
+  const [lookupFocusItem, setLookupFocusItem] = useState<InventoryItem | null>(null)
+  const [studentRequestDraft, setStudentRequestDraft] = useState<{ kind: RequestKind; subjectId: string } | null>(null)
+  const [scanModalOpen, setScanModalOpen] = useState(false)
+  const [globalCustodyTarget, setGlobalCustodyTarget] = useState<{ asset: Asset; mode: CustodyMode } | null>(null)
+  const [globalPrintAssets, setGlobalPrintAssets] = useState<Asset[] | null>(null)
+  const [receiptState, setReceiptState] = useState<{ asset: Asset; actionLabel: string } | null>(null)
+
+  useEffect(() => {
+    const intent = sessionStorage.getItem(PORTAL_INTENT_KEY)
+    if (intent === 'student') {
+      sessionStorage.removeItem(PORTAL_INTENT_KEY)
+      if (path !== '/student') navigate('/student', { replace: true })
+      return
+    }
+    if (intent === 'admin') {
+      sessionStorage.removeItem(PORTAL_INTENT_KEY)
+      if (user.isAdmin) {
+        if (path !== '/admin') navigate('/admin', { replace: true })
+      } else if (path !== '/') {
+        navigate('/', { replace: true })
+      }
+      return
+    }
+    if (user.role === 'student' && path === '/') {
+      navigate('/student', { replace: true })
+    }
+  }, [navigate, path, user.isAdmin, user.role])
 
   const refreshReferences = useCallback(async () => {
     try {
-      const [depts, cats, locs, usersList, txs, seeded] = await Promise.all([
+      const [depts, cats, locs, usersList, txs, seeded, hasLasu] = await Promise.all([
         fetchDepartments(),
         fetchCategories(),
         fetchLocations(user),
         fetchDepartmentUsers(user),
         fetchStockTransactions(user),
         checkIsBootstrapSeeded(),
+        checkIsLasuSeeded(),
       ])
       setDepartments(depts)
       setCategories(cats)
@@ -566,6 +1026,7 @@ function Workspace({
       setDirectoryUsers(usersList)
       setStockTransactions(txs)
       setBootstrapSeeded(seeded)
+      setLasuSeeded(hasLasu)
       setReferenceError('')
     } catch {
       setReferenceError('Some workspace directories could not be refreshed.')
@@ -575,6 +1036,24 @@ function Workspace({
   useEffect(() => {
     void refreshReferences()
   }, [refreshReferences])
+
+  useEffect(() => {
+    if (!user.isAdmin || autoSyncAttemptedRef.current || seeding) return
+    if (bootstrapSeeded && lasuSeeded) return
+    autoSyncAttemptedRef.current = true
+    setSeeding(true)
+    void scrapeAndSeedOnlineUniversityAssets(user)
+      .then((summary) => {
+        setScrapeSummary(summary)
+        return refreshReferences()
+      })
+      .catch(() => {
+        setReferenceError('Online university asset sync will retry when triggered manually.')
+      })
+      .finally(() => {
+        setSeeding(false)
+      })
+  }, [bootstrapSeeded, lasuSeeded, refreshReferences, seeding, user])
 
   // Real-time bounded listeners for core operational collections
   useEffect(() => {
@@ -606,6 +1085,9 @@ function Workspace({
               warrantyExpiry: v.warrantyExpiry ? String(v.warrantyExpiry) : null,
               serialNumber: v.serialNumber ? String(v.serialNumber) : null,
               notes: String(v.notes || ''),
+              dueDate: v.dueDate ? String(v.dueDate) : null,
+              lastAuditedAt: v.lastAuditedAt ? String(v.lastAuditedAt) : null,
+              lastAuditedBy: v.lastAuditedBy ? String(v.lastAuditedBy) : null,
               createdBy: String(v.createdBy || ''),
               createdAt: toIsoString(v.createdAt),
               updatedAt: toIsoString(v.updatedAt),
@@ -642,6 +1124,7 @@ function Workspace({
               minimumQuantity: minQty,
               unit: String(v.unit || 'units'),
               unitCost: typeof v.unitCost === 'number' ? v.unitCost : null,
+              supplier: String(v.supplier || ''),
               isLowStock: qty <= minQty,
               createdBy: String(v.createdBy || ''),
               createdAt: toIsoString(v.createdAt),
@@ -656,7 +1139,7 @@ function Workspace({
 
     const reqQ = user.isAdmin
       ? query(collection(db, 'requests'), limit(150))
-      : user.role === 'staff_member'
+      : user.role === 'staff_member' || user.role === 'student'
         ? query(
             collection(db, 'requests'),
             where('departmentId', '==', user.departmentId),
@@ -736,12 +1219,20 @@ function Workspace({
     const statusCounts: Record<string, number> = {}
     let totalAssetValue = 0
     let expiringWarranties = 0
+    let overdueAssets = 0
+    let auditedAssets = 0
     for (const a of assets) {
       statusCounts[a.status] = (statusCounts[a.status] || 0) + 1
       if (typeof a.purchaseCost === 'number') totalAssetValue += a.purchaseCost
       const warranty = getWarrantyState(a.warrantyExpiry)
       if (warranty.tone === 'warn' || warranty.tone === 'expired') {
         expiringWarranties += 1
+      }
+      if (getDueState(a.status, a.dueDate).isOverdue) {
+        overdueAssets += 1
+      }
+      if (a.lastAuditedAt) {
+        auditedAssets += 1
       }
     }
 
@@ -762,9 +1253,12 @@ function Workspace({
       assigned_assets: statusCounts.assigned || 0,
       maintenance_assets: statusCounts.maintenance || 0,
       damaged_assets: statusCounts.damaged || 0,
+      missing_assets: statusCounts.missing || 0,
       disposed_assets: statusCounts.disposed || 0,
       total_asset_value: totalAssetValue,
       expiring_warranties: expiringWarranties,
+      overdue_assets: overdueAssets,
+      audited_assets: auditedAssets,
       inventory_items: inventory.length,
       low_stock_items: lowStockItems,
       total_stock_value: totalStockValue,
@@ -774,6 +1268,21 @@ function Workspace({
       recent_activity: activityLogs.slice(0, 6),
     }
   }, [activityLogs, assets, inventory, requests])
+
+  const lookupMatches = useMemo(() => {
+    const q = quickLookup.trim().toLowerCase()
+    if (!q) return { assets: [] as Asset[], items: [] as InventoryItem[] }
+    return {
+      assets: assets
+        .filter((a) =>
+          `${a.assetTag} ${a.name} ${a.serialNumber ?? ''} ${a.assignedToName ?? ''}`.toLowerCase().includes(q),
+        )
+        .slice(0, 5),
+      items: inventory
+        .filter((i) => `${i.sku} ${i.name} ${i.supplier}`.toLowerCase().includes(q))
+        .slice(0, 4),
+    }
+  }, [assets, inventory, quickLookup])
 
   const [todayLabel] = useState(() =>
     new Intl.DateTimeFormat('en', { weekday: 'short', day: 'numeric', month: 'short' }).format(new Date()),
@@ -788,17 +1297,20 @@ function Workspace({
       title: 'WORKSPACE',
       items: [
         { label: 'Overview', icon: LayoutDashboard },
+        { label: 'Student portal', icon: GraduationCap },
         { label: 'Assets', icon: Tag },
         { label: 'Inventory', icon: Archive },
         { label: 'Requests', icon: ClipboardList },
+        { label: 'Maintenance & Loss', icon: Wrench },
       ],
     },
     {
       title: 'MANAGEMENT',
       items: [
         { label: 'Locations & Units', icon: MapPin },
+        { label: 'Reports & Audits', icon: FileBarChart2 },
         { label: 'Activity log', icon: Activity },
-        ...(user.isAdmin ? [{ label: 'Admin panel', icon: ShieldCheck }] : []),
+        { label: 'Admin panel', icon: ShieldCheck },
       ],
     },
   ]
@@ -806,7 +1318,19 @@ function Workspace({
   async function handleBootstrapWorkspace() {
     setSeeding(true)
     try {
-      await initializeStarterWorkspace(user)
+      const summary = await scrapeAndSeedOnlineUniversityAssets(user)
+      setScrapeSummary(summary)
+      await refreshReferences()
+    } finally {
+      setSeeding(false)
+    }
+  }
+
+  async function handleLoadLasuCatalog() {
+    setSeeding(true)
+    try {
+      const summary = await scrapeAndSeedOnlineUniversityAssets(user)
+      setScrapeSummary(summary)
       await refreshReferences()
     } finally {
       setSeeding(false)
@@ -852,6 +1376,12 @@ function Workspace({
                   {label === 'Inventory' && dashboard.low_stock_items > 0 && (
                     <span className="nav-count">{dashboard.low_stock_items}</span>
                   )}
+                  {label === 'Maintenance & Loss' &&
+                    dashboard.maintenance_assets + dashboard.damaged_assets + dashboard.missing_assets > 0 && (
+                      <span className="nav-count">
+                        {dashboard.maintenance_assets + dashboard.damaged_assets + dashboard.missing_assets}
+                      </span>
+                    )}
                 </button>
               ))}
             </div>
@@ -902,6 +1432,83 @@ function Workspace({
             <b>{active}</b>
           </div>
           <div className="topbar-actions">
+            <div className="topbar-lookup">
+              <div className="topbar-lookup-field">
+                <Search size={14} />
+                <input
+                  value={quickLookup}
+                  onChange={(e) => setQuickLookup(e.target.value)}
+                  placeholder="Quick tag, serial, or SKU lookup"
+                  aria-label="Quick tag, serial, or SKU lookup"
+                />
+                {quickLookup && (
+                  <button
+                    type="button"
+                    className="icon-button"
+                    style={{ width: '20px', height: '20px' }}
+                    aria-label="Clear lookup"
+                    onClick={() => setQuickLookup('')}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+              {quickLookup.trim() && (
+                <div className="lookup-dropdown" role="listbox">
+                  {lookupMatches.assets.map((asset) => (
+                    <button
+                      key={asset.id}
+                      type="button"
+                      className="lookup-item"
+                      onClick={() => {
+                        setQuickLookup('')
+                        setLookupFocusAsset(asset)
+                        setActive('Assets')
+                      }}
+                    >
+                      <span className="lookup-item-main">
+                        <b>{asset.name}</b>
+                        <small className="mono">
+                          {asset.assetTag} · {asset.locationName}
+                        </small>
+                      </span>
+                      <span className="lookup-item-kind">{asset.status}</span>
+                    </button>
+                  ))}
+                  {lookupMatches.items.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="lookup-item"
+                      onClick={() => {
+                        setQuickLookup('')
+                        setLookupFocusItem(item)
+                        setActive('Inventory')
+                      }}
+                    >
+                      <span className="lookup-item-main">
+                        <b>{item.name}</b>
+                        <small className="mono">
+                          {item.sku} · {item.quantity} {item.unit} left
+                        </small>
+                      </span>
+                      <span className="lookup-item-kind">Stock</span>
+                    </button>
+                  ))}
+                  {!lookupMatches.assets.length && !lookupMatches.items.length && (
+                    <div className="lookup-empty">No matching tag, serial, or SKU found.</div>
+                  )}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              className="button button-subtle button-small"
+              onClick={() => setScanModalOpen(true)}
+              title="Scan asset barcode or lookup tag"
+            >
+              <QrCode size={15} /> Scan tag
+            </button>
             <div className="date-chip">{todayLabel}</div>
             <div className="notification-wrap">
               <button
@@ -911,7 +1518,7 @@ function Workspace({
                 onClick={() => setNotificationsOpen((open) => !open)}
               >
                 <Bell size={18} />
-                {(dashboard.pending_requests > 0 || dashboard.low_stock_items > 0) && <i />}
+                {(dashboard.pending_requests > 0 || dashboard.low_stock_items > 0 || dashboard.overdue_assets > 0) && <i />}
               </button>
               {notificationsOpen && (
                 <div className="notification-popover">
@@ -926,18 +1533,48 @@ function Workspace({
                       ? `${dashboard.low_stock_items} stock item${dashboard.low_stock_items === 1 ? '' : 's'} below minimum threshold.`
                       : 'All consumables are above minimum stock.'}
                   </p>
-                  {dashboard.pending_requests > 0 && (
-                    <button
-                      className="text-button"
-                      style={{ marginTop: '8px' }}
-                      onClick={() => {
-                        setNotificationsOpen(false)
-                        navigate('/requests')
-                      }}
-                    >
-                      Open requests <ArrowUpRight size={14} />
-                    </button>
-                  )}
+                  <p>
+                    {dashboard.overdue_assets > 0
+                      ? `${dashboard.overdue_assets} loaned asset${dashboard.overdue_assets === 1 ? '' : 's'} past return due date.`
+                      : 'No overdue asset returns.'}
+                  </p>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', marginTop: '8px' }}>
+                    {dashboard.pending_requests > 0 && (
+                      <button
+                        className="text-button"
+                        onClick={() => {
+                          setNotificationsOpen(false)
+                          navigate('/requests')
+                        }}
+                      >
+                        Requests <ArrowUpRight size={13} />
+                      </button>
+                    )}
+                    {dashboard.low_stock_items > 0 && (
+                      <button
+                        className="text-button"
+                        onClick={() => {
+                          setNotificationsOpen(false)
+                          setInventoryFilter('low')
+                          navigate('/inventory')
+                        }}
+                      >
+                        Reorder list <ArrowUpRight size={13} />
+                      </button>
+                    )}
+                    {dashboard.overdue_assets > 0 && (
+                      <button
+                        className="text-button"
+                        onClick={() => {
+                          setNotificationsOpen(false)
+                          setAssetStatusFilter('overdue')
+                          navigate('/assets')
+                        }}
+                      >
+                        Overdue loans <ArrowUpRight size={13} />
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -951,21 +1588,32 @@ function Workspace({
 
         <div className="page-content">
           {referenceError && <div className="error-banner">{referenceError}</div>}
-          {user.isAdmin && !bootstrapSeeded && (
+          {user.isAdmin && (!bootstrapSeeded || !lasuSeeded) && (
             <div className="bootstrap-banner">
               <div>
-                <h3>Initialize starter university workspace</h3>
+                <h3>
+                  {seeding
+                    ? 'Scraping & syncing online LASU university assets…'
+                    : !bootstrapSeeded
+                      ? 'Initialize LASU university workspace'
+                      : 'Sync online LASU all-campus assets'}
+                </h3>
                 <p>
-                  Populate sample departments, categories, rooms, equipment, and stock items to start immediately.
+                  Pulling live institutional records across Ojo, Epe, and Ikeja (LASUCOM) campuses—faculties, ICT/CBT centers, libraries, laboratories, and equipment.
                 </p>
               </div>
               <button
                 type="button"
                 className="button button-primary"
                 disabled={seeding}
-                onClick={() => void handleBootstrapWorkspace()}
+                onClick={() =>
+                  void (!bootstrapSeeded ? handleBootstrapWorkspace() : handleLoadLasuCatalog())
+                }
               >
-                <Sparkles size={15} /> {seeding ? 'Initializing…' : 'Initialize starter data'}
+                <Database size={15} />{' '}
+                {seeding
+                  ? 'Scraping & syncing…'
+                  : 'Sync online LASU assets'}
               </button>
             </div>
           )}
@@ -974,15 +1622,37 @@ function Workspace({
             <DashboardPage
               greeting={greeting}
               data={dashboard}
+              assets={assets}
+              inventory={inventory}
               onNavigateSection={setActive}
+              onOpenScan={() => setScanModalOpen(true)}
+              onInspectAsset={(asset) => {
+                setLookupFocusAsset(asset)
+                setActive('Assets')
+              }}
               onJumpLowStock={() => {
                 setInventoryFilter('low')
                 setActive('Inventory')
               }}
-              onJumpMaintenance={() => {
-                setAssetStatusFilter('maintenance')
+              onJumpMaintenance={() => setActive('Maintenance & Loss')}
+              onJumpOverdue={() => {
+                setAssetStatusFilter('overdue')
                 setActive('Assets')
               }}
+            />
+          )}
+
+          {active === 'Student portal' && (
+            <StudentPortalPage
+              user={user}
+              assets={assets}
+              inventory={inventory}
+              locations={locations}
+              requests={requests}
+              activityLogs={activityLogs}
+              onOpenRequestModal={(kind = 'asset', subjectId = '') =>
+                setStudentRequestDraft({ kind, subjectId })
+              }
             />
           )}
 
@@ -997,6 +1667,10 @@ function Workspace({
               activityLogs={activityLogs}
               statusFilter={assetStatusFilter}
               setStatusFilter={setAssetStatusFilter}
+              externalFocusAsset={lookupFocusAsset}
+              onClearExternalFocus={() => setLookupFocusAsset(null)}
+              onOpenScan={() => setScanModalOpen(true)}
+              onOpenReceipt={(asset, actionLabel) => setReceiptState({ asset, actionLabel })}
             />
           )}
 
@@ -1011,6 +1685,8 @@ function Workspace({
               filterMode={inventoryFilter}
               setFilterMode={setInventoryFilter}
               onRefreshLedger={() => void refreshReferences()}
+              externalFocusItem={lookupFocusItem}
+              onClearExternalFocus={() => setLookupFocusItem(null)}
             />
           )}
 
@@ -1024,13 +1700,48 @@ function Workspace({
             />
           )}
 
+          {active === 'Maintenance & Loss' && (
+            <MaintenanceLossPage
+              user={user}
+              assets={assets}
+              locations={locations}
+              directoryUsers={directoryUsers}
+              requests={requests}
+              activityLogs={activityLogs}
+              onOpenAssetDetail={(asset) => {
+                setLookupFocusAsset(asset)
+                setActive('Assets')
+              }}
+              onOpenCustody={(asset, mode) => setGlobalCustodyTarget({ asset, mode })}
+              onRefresh={() => void refreshReferences()}
+            />
+          )}
+
           {active === 'Locations & Units' && (
             <LocationsPage
               user={user}
               departments={departments}
               locations={locations}
               categories={categories}
+              assets={assets}
+              inventory={inventory}
+              onInspectAsset={(asset) => {
+                setLookupFocusAsset(asset)
+                setActive('Assets')
+              }}
               onRefresh={() => void refreshReferences()}
+            />
+          )}
+
+          {active === 'Reports & Audits' && (
+            <ReportsPage
+              user={user}
+              departments={departments}
+              assets={assets}
+              inventory={inventory}
+              stockTransactions={stockTransactions}
+              directoryUsers={directoryUsers}
+              activityLogs={activityLogs}
             />
           )}
 
@@ -1041,8 +1752,10 @@ function Workspace({
               user={user}
               departments={departments}
               users={directoryUsers}
-              bootstrapSeeded={bootstrapSeeded}
-              onSeed={handleBootstrapWorkspace}
+              seeding={seeding}
+              scrapeSummary={scrapeSummary}
+              onSeed={handleLoadLasuCatalog}
+              onSignOut={onSignOut}
               onRefresh={() => {
                 void refreshReferences()
                 onRefreshUser()
@@ -1051,6 +1764,94 @@ function Workspace({
           )}
         </div>
       </main>
+
+      {scanModalOpen && (
+        <QuickScanModal
+          user={user}
+          assets={assets}
+          locations={locations}
+          canEdit={['super_admin', 'departmental_admin', 'inventory_officer'].includes(user.role)}
+          onClose={() => setScanModalOpen(false)}
+          onOpenDetail={(asset) => {
+            setScanModalOpen(false)
+            setLookupFocusAsset(asset)
+            setActive('Assets')
+          }}
+          onOpenCustody={(asset, mode) => {
+            setScanModalOpen(false)
+            setGlobalCustodyTarget({ asset, mode })
+          }}
+          onPrintTag={(asset) => {
+            setScanModalOpen(false)
+            setGlobalPrintAssets([asset])
+          }}
+          onRequestAction={(asset, kind) => {
+            setScanModalOpen(false)
+            setStudentRequestDraft({ kind, subjectId: asset.id })
+          }}
+        />
+      )}
+
+      {globalCustodyTarget && (
+        <AssetCustodyModal
+          mode={globalCustodyTarget.mode}
+          asset={globalCustodyTarget.asset}
+          user={user}
+          locations={locations}
+          users={directoryUsers}
+          onClose={() => setGlobalCustodyTarget(null)}
+          onCompleted={() => {
+            const target = globalCustodyTarget
+            setGlobalCustodyTarget(null)
+            setReceiptState({
+              asset: target.asset,
+              actionLabel:
+                target.mode === 'checkout'
+                  ? 'Checked out'
+                  : target.mode === 'return'
+                    ? 'Checked in'
+                    : 'Returned to service',
+            })
+          }}
+        />
+      )}
+
+      {globalPrintAssets && (
+        <AssetTagPrintModal
+          assets={globalPrintAssets}
+          departments={departments}
+          fallbackDepartmentName={user.departmentName}
+          onClose={() => setGlobalPrintAssets(null)}
+        />
+      )}
+
+      {receiptState && (
+        <CustodyReceiptModal
+          asset={assets.find((a) => a.id === receiptState.asset.id) ?? receiptState.asset}
+          departmentName={
+            departments.find((d) => d.id === receiptState.asset.departmentId)?.name ??
+            user.departmentName
+          }
+          issuedByName={user.fullName}
+          actionLabel={receiptState.actionLabel}
+          onClose={() => setReceiptState(null)}
+        />
+      )}
+
+      {studentRequestDraft && (
+        <RequestModal
+          user={user}
+          assets={assets}
+          items={inventory}
+          initialKind={studentRequestDraft.kind}
+          initialSubjectId={studentRequestDraft.subjectId}
+          onClose={() => setStudentRequestDraft(null)}
+          onSaved={() => {
+            setStudentRequestDraft(null)
+            void refreshReferences()
+          }}
+        />
+      )}
     </div>
   )
 }
@@ -1081,15 +1882,25 @@ function PageHeading({
 function DashboardPage({
   greeting,
   data,
+  assets,
+  inventory,
   onNavigateSection,
+  onOpenScan,
+  onInspectAsset,
   onJumpLowStock,
   onJumpMaintenance,
+  onJumpOverdue,
 }: {
   greeting: string
   data: Dashboard
+  assets: Asset[]
+  inventory: InventoryItem[]
   onNavigateSection: (section: string) => void
+  onOpenScan: () => void
+  onInspectAsset: (asset: Asset) => void
   onJumpLowStock: () => void
   onJumpMaintenance: () => void
+  onJumpOverdue: () => void
 }) {
   function exportReport() {
     downloadCsv(
@@ -1099,8 +1910,11 @@ function DashboardPage({
         ['Registered assets', data.total_assets],
         ['Available assets', data.available_assets],
         ['Assigned assets', data.assigned_assets],
+        ['Overdue asset returns', data.overdue_assets],
         ['In maintenance', data.maintenance_assets],
         ['Damaged assets', data.damaged_assets],
+        ['Missing assets', data.missing_assets],
+        ['Physically audited assets', data.audited_assets],
         ['Asset book value (USD)', data.total_asset_value.toFixed(2)],
         ['Expiring/expired warranties', data.expiring_warranties],
         ['Stock items', data.inventory_items],
@@ -1110,6 +1924,22 @@ function DashboardPage({
       ],
     )
   }
+
+  const priorityAssets = useMemo(
+    () =>
+      assets
+        .filter(
+          (a) =>
+            a.status === 'missing' ||
+            a.status === 'damaged' ||
+            a.status === 'maintenance' ||
+            getDueState(a.status, a.dueDate).isOverdue,
+        )
+        .slice(0, 6),
+    [assets],
+  )
+  const lowStockList = useMemo(() => inventory.filter((i) => i.isLowStock).slice(0, 5), [inventory])
+  const auditCoveragePct = data.total_assets ? Math.round((data.audited_assets / data.total_assets) * 100) : 0
 
   const metrics = [
     {
@@ -1124,7 +1954,7 @@ function DashboardPage({
       value: data.assigned_assets.toLocaleString(),
       icon: ArrowUpRight,
       tone: 'blue',
-      note: 'Active custody checkouts',
+      note: data.overdue_assets > 0 ? `${data.overdue_assets} past due date` : 'Active custody checkouts',
     },
     {
       label: 'Stock items',
@@ -1138,7 +1968,7 @@ function DashboardPage({
       value: data.pending_requests.toLocaleString(),
       icon: ClipboardList,
       tone: 'amber',
-      note: 'Awaiting officer review',
+      note: `${auditCoveragePct}% physical audit verified`,
     },
   ]
 
@@ -1147,11 +1977,19 @@ function DashboardPage({
       <PageHeading
         eyebrow="DEPARTMENT SNAPSHOT"
         title={greeting}
-        description="Real-time equipment custody, consumable thresholds, and approval queues."
+        description="Real-time equipment custody, loss-prevention alerts, consumable thresholds, and audit readiness."
         action={
-          <button className="button button-subtle" onClick={exportReport}>
-            <ArrowDownRight size={16} /> Export summary CSV
-          </button>
+          <>
+            <button type="button" className="button button-subtle" onClick={onOpenScan}>
+              <QrCode size={16} /> Scan tag
+            </button>
+            <button type="button" className="button button-subtle" onClick={() => onNavigateSection('Reports & Audits')}>
+              <FileBarChart2 size={16} /> Instant reports
+            </button>
+            <button className="button button-subtle" onClick={exportReport}>
+              <ArrowDownRight size={16} /> Export CSV
+            </button>
+          </>
         }
       />
 
@@ -1176,9 +2014,21 @@ function DashboardPage({
         >
           <span className="alert-item-copy">
             <b>Reorder alerts</b>
-            <span>{data.low_stock_items > 0 ? 'Items at or below minimum stock' : 'All stock levels healthy'}</span>
+            <span>{data.low_stock_items > 0 ? 'Items at or below minimum' : 'All stock levels healthy'}</span>
           </span>
           <span className="alert-item-count">{data.low_stock_items}</span>
+        </button>
+
+        <button
+          type="button"
+          className={`alert-item ${data.overdue_assets > 0 ? 'danger' : 'ok'}`}
+          onClick={onJumpOverdue}
+        >
+          <span className="alert-item-copy">
+            <b>Overdue returns</b>
+            <span>{data.overdue_assets > 0 ? 'Loaned gear past due date' : 'All checkouts on schedule'}</span>
+          </span>
+          <span className="alert-item-count">{data.overdue_assets}</span>
         </button>
 
         <button
@@ -1188,21 +2038,21 @@ function DashboardPage({
         >
           <span className="alert-item-copy">
             <b>Maintenance & damaged</b>
-            <span>Equipment needing repair or inspection</span>
+            <span>Equipment needing service</span>
           </span>
           <span className="alert-item-count">{data.maintenance_assets + data.damaged_assets}</span>
         </button>
 
         <button
           type="button"
-          className={`alert-item ${data.expiring_warranties > 0 ? 'warn' : 'ok'}`}
-          onClick={() => onNavigateSection('Assets')}
+          className={`alert-item ${data.missing_assets > 0 ? 'danger' : 'ok'}`}
+          onClick={onJumpMaintenance}
         >
           <span className="alert-item-copy">
-            <b>Warranty watch</b>
-            <span>Expired or expiring within 30 days</span>
+            <b>Missing property</b>
+            <span>{data.missing_assets > 0 ? 'Unaccounted items flagged' : `${auditCoveragePct}% room-verified`}</span>
           </span>
-          <span className="alert-item-count">{data.expiring_warranties}</span>
+          <span className="alert-item-count">{data.missing_assets}</span>
         </button>
       </section>
 
@@ -1215,6 +2065,87 @@ function DashboardPage({
       >
         <DashboardCharts data={data} />
       </Suspense>
+
+      <section className="watchlist-grid">
+        <div className="panel activity-panel" style={{ marginTop: 0 }}>
+          <div className="panel-heading">
+            <div>
+              <h3>Equipment needing attention</h3>
+              <p>Damaged, under-repair, missing, and overdue items</p>
+            </div>
+            <button className="text-button" onClick={onJumpMaintenance}>
+              Open triage <ArrowUpRight size={15} />
+            </button>
+          </div>
+          {priorityAssets.length ? (
+            <div className="activity-list">
+              {priorityAssets.map((asset) => {
+                const due = getDueState(asset.status, asset.dueDate)
+                return (
+                  <div
+                    className="activity-row clickable-row"
+                    key={asset.id}
+                    onClick={() => onInspectAsset(asset)}
+                  >
+                    <div className="activity-mark">
+                      <AlertTriangle size={15} />
+                    </div>
+                    <div className="activity-copy">
+                      <b>{asset.name}</b>
+                      <span>
+                        <span className="mono">{asset.assetTag}</span> · {asset.locationName}
+                        {asset.assignedToName ? ` · ${asset.assignedToName}` : ''}
+                        {due.label ? ` · ${due.label}` : ''}
+                      </span>
+                    </div>
+                    <StatusPill value={asset.status} />
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <EmptyState text="All registered equipment is accounted for and operational." />
+          )}
+        </div>
+
+        <div className="panel activity-panel" style={{ marginTop: 0 }}>
+          <div className="panel-heading">
+            <div>
+              <h3>Low-stock reorder watchlist</h3>
+              <p>Consumables below minimum quantity threshold</p>
+            </div>
+            <button className="text-button" onClick={onJumpLowStock}>
+              Reconcile / restock <ArrowUpRight size={15} />
+            </button>
+          </div>
+          {lowStockList.length ? (
+            <div className="activity-list">
+              {lowStockList.map((item) => (
+                <div
+                  className="activity-row clickable-row"
+                  key={item.id}
+                  onClick={onJumpLowStock}
+                >
+                  <div className="activity-mark">
+                    <Boxes size={15} />
+                  </div>
+                  <div className="activity-copy">
+                    <b>{item.name}</b>
+                    <span>
+                      <span className="mono">{item.sku}</span> · {item.locationName}
+                    </span>
+                  </div>
+                  <span className="stock-low tabular-nums">
+                    {item.quantity} / {item.minimumQuantity} {item.unit}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <EmptyState text="All consumable supplies are above minimum stock levels." />
+          )}
+        </div>
+      </section>
 
       <section className="panel activity-panel">
         <div className="panel-heading">
@@ -1242,6 +2173,10 @@ function AssetsPage({
   activityLogs,
   statusFilter,
   setStatusFilter,
+  externalFocusAsset,
+  onClearExternalFocus,
+  onOpenScan,
+  onOpenReceipt,
 }: {
   user: User
   assets: Asset[]
@@ -1252,33 +2187,62 @@ function AssetsPage({
   activityLogs: ActivityRecord[]
   statusFilter: string
   setStatusFilter: (status: string) => void
+  externalFocusAsset: Asset | null
+  onClearExternalFocus: () => void
+  onOpenScan: () => void
+  onOpenReceipt: (asset: Asset, actionLabel: string) => void
 }) {
   const [search, setSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('all')
+  const [locationFilter, setLocationFilter] = useState('all')
   const [modal, setModal] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
   const [selectedAsset, setSelectedAsset] = useState<Asset | null>(null)
-  const [printingAsset, setPrintingAsset] = useState<Asset | null>(null)
+  const [custodyTarget, setCustodyTarget] = useState<{ asset: Asset; mode: CustodyMode } | null>(null)
+  const [printingAssets, setPrintingAssets] = useState<Asset[] | null>(null)
+  const [quickRequest, setQuickRequest] = useState<{ asset: Asset; kind: 'return' | 'maintenance' } | null>(null)
 
   const canEdit = ['super_admin', 'departmental_admin', 'inventory_officer'].includes(user.role)
+  const activeDetailAsset = selectedAsset ?? externalFocusAsset
 
   const shown = useMemo(
     () =>
       assets.filter((asset) => {
-        if (statusFilter !== 'all' && asset.status !== statusFilter) return false
+        if (statusFilter === 'overdue') {
+          if (!getDueState(asset.status, asset.dueDate).isOverdue) return false
+        } else if (statusFilter === 'mine') {
+          if (asset.assignedToId !== user.uid) return false
+        } else if (statusFilter !== 'all' && asset.status !== statusFilter) {
+          return false
+        }
         if (categoryFilter !== 'all' && asset.categoryId !== categoryFilter) return false
+        if (locationFilter !== 'all' && asset.locationId !== locationFilter) return false
         if (search.trim()) {
-          const hay = `${asset.assetTag} ${asset.name} ${asset.serialNumber ?? ''} ${asset.assignedToName ?? ''}`.toLowerCase()
+          const hay = `${asset.assetTag} ${asset.name} ${asset.serialNumber ?? ''} ${asset.assignedToName ?? ''} ${asset.locationName}`.toLowerCase()
           if (!hay.includes(search.toLowerCase())) return false
         }
         return true
       }),
-    [assets, categoryFilter, search, statusFilter],
+    [assets, categoryFilter, locationFilter, search, statusFilter, user.uid],
+  )
+
+  const overdueCount = useMemo(
+    () => assets.filter((a) => getDueState(a.status, a.dueDate).isOverdue).length,
+    [assets],
+  )
+  const missingCount = useMemo(
+    () => assets.filter((a) => a.status === 'missing').length,
+    [assets],
+  )
+  const myCustodyCount = useMemo(
+    () => assets.filter((a) => a.assignedToId === user.uid).length,
+    [assets, user.uid],
   )
 
   function exportAssetsCsv() {
     downloadCsv(
       `unitrack-assets-${new Date().toISOString().slice(0, 10)}.csv`,
-      ['Asset Tag', 'Name', 'Category', 'Location', 'Status', 'Condition', 'Custodian', 'Serial Number', 'Purchase Cost', 'Warranty Expiry'],
+      ['Asset Tag', 'Name', 'Category', 'Location', 'Status', 'Condition', 'Custodian', 'Due Date', 'Last Audited', 'Serial Number', 'Purchase Cost', 'Warranty Expiry'],
       shown.map((a) => [
         a.assetTag,
         a.name,
@@ -1287,6 +2251,8 @@ function AssetsPage({
         a.status,
         a.condition,
         a.assignedToName ?? '',
+        a.dueDate ?? '',
+        a.lastAuditedAt ?? '',
         a.serialNumber ?? '',
         a.purchaseCost ?? '',
         a.warrantyExpiry ?? '',
@@ -1299,16 +2265,31 @@ function AssetsPage({
       <PageHeading
         eyebrow="ASSET REGISTER"
         title="Assets"
-        description="Track equipment ownership, room location, warranty coverage, and tag labels."
+        description="Track equipment ownership, room location, custody due dates, physical audit dates, and printable barcode tags."
         action={
           <>
+            <button type="button" className="button button-subtle" onClick={onOpenScan}>
+              <QrCode size={15} /> Scan tag
+            </button>
+            <button
+              className="button button-subtle"
+              onClick={() => setPrintingAssets(shown.slice(0, 24))}
+              disabled={!shown.length}
+            >
+              <Printer size={15} /> Print labels ({Math.min(shown.length, 24)})
+            </button>
             <button className="button button-subtle" onClick={exportAssetsCsv} disabled={!shown.length}>
               <ArrowDownRight size={16} /> Export CSV
             </button>
             {canEdit && (
-              <button className="button button-primary" onClick={() => setModal(true)}>
-                <Plus size={17} /> Register asset
-              </button>
+              <>
+                <button type="button" className="button button-subtle" onClick={() => setImportOpen(true)}>
+                  <Upload size={15} /> Import CSV
+                </button>
+                <button className="button button-primary" onClick={() => setModal(true)}>
+                  <Plus size={17} /> Register asset
+                </button>
+              </>
             )}
           </>
         }
@@ -1321,7 +2302,7 @@ function AssetsPage({
             <input
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search tag, name, serial, or custodian"
+              placeholder="Search tag, name, serial, room, or custodian"
             />
           </div>
           <div className="segmented" role="tablist" aria-label="Asset status filter">
@@ -1329,8 +2310,11 @@ function AssetsPage({
               { id: 'all', label: 'All' },
               { id: 'available', label: 'Available' },
               { id: 'assigned', label: 'Assigned' },
+              { id: 'overdue', label: `Overdue${overdueCount ? ` (${overdueCount})` : ''}` },
+              { id: 'mine', label: `My custody${myCustodyCount ? ` (${myCustodyCount})` : ''}` },
               { id: 'maintenance', label: 'Maintenance' },
               { id: 'damaged', label: 'Damaged' },
+              { id: 'missing', label: `Missing${missingCount ? ` (${missingCount})` : ''}` },
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -1355,6 +2339,19 @@ function AssetsPage({
               </option>
             ))}
           </select>
+          <select
+            className="filter-select"
+            aria-label="Filter by location or room"
+            value={locationFilter}
+            onChange={(e) => setLocationFilter(e.target.value)}
+          >
+            <option value="all">All rooms & labs</option>
+            {locations.map((l) => (
+              <option key={l.id} value={l.id}>
+                {l.name} {l.room ? `(${l.room})` : ''}
+              </option>
+            ))}
+          </select>
         </div>
         <span className="result-count">{shown.length} records</span>
       </div>
@@ -1365,8 +2362,8 @@ function AssetsPage({
             <tr>
               <th>ASSET</th>
               <th>CATEGORY</th>
-              <th>LOCATION</th>
-              <th>CUSTODIAN</th>
+              <th>LOCATION & AUDIT</th>
+              <th>CUSTODIAN & DUE</th>
               <th>WARRANTY</th>
               <th>STATUS</th>
               <th />
@@ -1375,6 +2372,8 @@ function AssetsPage({
           <tbody>
             {shown.map((asset) => {
               const warranty = getWarrantyState(asset.warrantyExpiry)
+              const due = getDueState(asset.status, asset.dueDate)
+              const locObj = locations.find((l) => l.id === asset.locationId)
               return (
                 <tr
                   key={asset.id}
@@ -1396,8 +2395,34 @@ function AssetsPage({
                     </div>
                   </td>
                   <td>{asset.categoryName}</td>
-                  <td>{asset.locationName}</td>
-                  <td>{asset.assignedToName ?? <span className="muted">—</span>}</td>
+                  <td>
+                    <div className="entity-cell">
+                      <span>
+                        <b>{asset.locationName}</b>
+                        <small>
+                          {[locObj?.room ? `Room ${locObj.room}` : '', asset.lastAuditedAt ? `Audited ${asset.lastAuditedAt}` : 'Not audited']
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </small>
+                      </span>
+                    </div>
+                  </td>
+                  <td>
+                    {asset.assignedToName ? (
+                      <div className="entity-cell">
+                        <span>
+                          <b>{asset.assignedToName}</b>
+                          {due.label && (
+                            <small className={`warranty-text warranty-${due.tone === 'overdue' ? 'expired' : due.tone}`}>
+                              {due.label}
+                            </small>
+                          )}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
+                  </td>
                   <td>
                     <span className={`warranty-text warranty-${warranty.tone}`}>{warranty.label}</span>
                   </td>
@@ -1406,20 +2431,50 @@ function AssetsPage({
                   </td>
                   <td onClick={(e) => e.stopPropagation()}>
                     <div className="row-actions">
+                      {canEdit && asset.status === 'available' && (
+                        <button
+                          type="button"
+                          className="button button-subtle button-small"
+                          onClick={() => setCustodyTarget({ asset, mode: 'checkout' })}
+                        >
+                          <ArrowLeftRight size={13} /> Check out
+                        </button>
+                      )}
+                      {canEdit && asset.status === 'assigned' && (
+                        <button
+                          type="button"
+                          className="button button-subtle button-small"
+                          onClick={() => setCustodyTarget({ asset, mode: 'return' })}
+                        >
+                          <ArrowLeftRight size={13} /> Check in
+                        </button>
+                      )}
+                      {canEdit && (asset.status === 'maintenance' || asset.status === 'damaged') && (
+                        <button
+                          type="button"
+                          className="button button-subtle button-small"
+                          onClick={() => setCustodyTarget({ asset, mode: 'service' })}
+                        >
+                          <Wrench size={13} /> Service
+                        </button>
+                      )}
+                      {!canEdit && asset.status === 'assigned' && asset.assignedToId === user.uid && (
+                        <button
+                          type="button"
+                          className="button button-subtle button-small"
+                          onClick={() => setQuickRequest({ asset, kind: 'return' })}
+                        >
+                          Return
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="button button-subtle button-small"
-                        onClick={() => setPrintingAsset(asset)}
+                        onClick={() => setPrintingAssets([asset])}
                         title="Print barcode label"
+                        aria-label={`Print barcode label for ${asset.assetTag}`}
                       >
                         <Printer size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="button button-subtle button-small"
-                        onClick={() => setSelectedAsset(asset)}
-                      >
-                        {canEdit ? 'Manage' : 'Details'}
                       </button>
                     </div>
                   </td>
@@ -1450,32 +2505,99 @@ function AssetsPage({
         />
       )}
 
-      {selectedAsset && (
+      {importOpen && (
+        <BulkImportModal
+          kind="assets"
+          user={user}
+          departments={departments}
+          categories={categories}
+          locations={locations}
+          onClose={() => setImportOpen(false)}
+          onImported={() => setImportOpen(false)}
+        />
+      )}
+
+      {activeDetailAsset && (
         <AssetDetailModal
-          asset={selectedAsset}
+          asset={activeDetailAsset}
           user={user}
           canEdit={canEdit}
           categories={categories}
           locations={locations}
           users={directoryUsers}
           activityLogs={activityLogs}
-          onClose={() => setSelectedAsset(null)}
-          onSaved={() => setSelectedAsset(null)}
+          onClose={() => {
+            setSelectedAsset(null)
+            onClearExternalFocus()
+          }}
+          onSaved={() => {
+            setSelectedAsset(null)
+            onClearExternalFocus()
+          }}
           onPrintTag={(target) => {
             setSelectedAsset(null)
-            setPrintingAsset(target)
+            onClearExternalFocus()
+            setPrintingAssets([target])
+          }}
+          onOpenCustody={(target, mode) => {
+            setSelectedAsset(null)
+            onClearExternalFocus()
+            setCustodyTarget({ asset: target, mode })
+          }}
+          onOpenReceipt={(target) => {
+            setSelectedAsset(null)
+            onClearExternalFocus()
+            onOpenReceipt(target, 'Active custody record')
+          }}
+          onRequestAction={(target, kind) => {
+            setSelectedAsset(null)
+            onClearExternalFocus()
+            setQuickRequest({ asset: target, kind })
           }}
         />
       )}
 
-      {printingAsset && (
+      {custodyTarget && (
+        <AssetCustodyModal
+          mode={custodyTarget.mode}
+          asset={custodyTarget.asset}
+          user={user}
+          locations={locations}
+          users={directoryUsers}
+          onClose={() => setCustodyTarget(null)}
+          onCompleted={() => {
+            const completed = custodyTarget
+            setCustodyTarget(null)
+            onOpenReceipt(
+              completed.asset,
+              completed.mode === 'checkout'
+                ? 'Checked out'
+                : completed.mode === 'return'
+                  ? 'Checked in'
+                  : 'Returned to service',
+            )
+          }}
+        />
+      )}
+
+      {quickRequest && (
+        <RequestModal
+          user={user}
+          assets={assets}
+          items={[]}
+          initialKind={quickRequest.kind}
+          initialSubjectId={quickRequest.asset.id}
+          onClose={() => setQuickRequest(null)}
+          onSaved={() => setQuickRequest(null)}
+        />
+      )}
+
+      {printingAssets && (
         <AssetTagPrintModal
-          asset={printingAsset}
-          departmentName={
-            departments.find((d) => d.id === printingAsset.departmentId)?.name ??
-            user.departmentName
-          }
-          onClose={() => setPrintingAsset(null)}
+          assets={printingAssets}
+          departments={departments}
+          fallbackDepartmentName={user.departmentName}
+          onClose={() => setPrintingAssets(null)}
         />
       )}
     </>
@@ -1492,6 +2614,8 @@ function InventoryPage({
   filterMode,
   setFilterMode,
   onRefreshLedger,
+  externalFocusItem,
+  onClearExternalFocus,
 }: {
   user: User
   items: InventoryItem[]
@@ -1502,20 +2626,25 @@ function InventoryPage({
   filterMode: 'all' | 'low'
   setFilterMode: (mode: 'all' | 'low') => void
   onRefreshLedger: () => void
+  externalFocusItem: InventoryItem | null
+  onClearExternalFocus: () => void
 }) {
   const [viewTab, setViewTab] = useState<'levels' | 'ledger'>('levels')
   const [modal, setModal] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
+  const [reconcileOpen, setReconcileOpen] = useState(false)
   const [adjusting, setAdjusting] = useState<InventoryItem | null>(null)
   const [search, setSearch] = useState('')
 
   const canEdit = ['super_admin', 'departmental_admin', 'inventory_officer'].includes(user.role)
+  const activeAdjustItem = adjusting ?? (canEdit ? externalFocusItem : null)
 
   const shown = useMemo(
     () =>
       items.filter((item) => {
         if (filterMode === 'low' && !item.isLowStock) return false
         if (search.trim()) {
-          const hay = `${item.name} ${item.sku} ${item.locationName}`.toLowerCase()
+          const hay = `${item.name} ${item.sku} ${item.locationName} ${item.supplier}`.toLowerCase()
           if (!hay.includes(search.toLowerCase())) return false
         }
         return true
@@ -1532,16 +2661,22 @@ function InventoryPage({
   function exportReorderCsv() {
     downloadCsv(
       `unitrack-reorder-list-${new Date().toISOString().slice(0, 10)}.csv`,
-      ['SKU', 'Item Name', 'Location', 'On Hand', 'Minimum Required', 'Recommended Order Qty', 'Unit'],
-      lowStockItems.map((i) => [
-        i.sku,
-        i.name,
-        i.locationName,
-        i.quantity,
-        i.minimumQuantity,
-        Math.max(1, i.minimumQuantity * 2 - i.quantity),
-        i.unit,
-      ]),
+      ['SKU', 'Item Name', 'Supplier', 'Location', 'On Hand', 'Minimum Required', 'Recommended Order Qty', 'Unit', 'Est. Reorder Cost (USD)'],
+      lowStockItems.map((i) => {
+        const orderQty = Math.max(1, i.minimumQuantity * 2 - i.quantity)
+        const estCost = typeof i.unitCost === 'number' ? (orderQty * i.unitCost).toFixed(2) : ''
+        return [
+          i.sku,
+          i.name,
+          i.supplier || 'Unspecified',
+          i.locationName,
+          i.quantity,
+          i.minimumQuantity,
+          orderQty,
+          i.unit,
+          estCost,
+        ]
+      }),
     )
   }
 
@@ -1550,9 +2685,19 @@ function InventoryPage({
       <PageHeading
         eyebrow="STOCK CONTROL"
         title="Inventory"
-        description="Monitor consumables, reorder alerts, and immutable stock movement history."
+        description="Monitor consumables, reconcile physical shelf counts against system balances, and log every restock or issue."
         action={
           <>
+            {canEdit && (
+              <button
+                type="button"
+                className="button button-subtle"
+                onClick={() => setReconcileOpen(true)}
+                disabled={!items.length}
+              >
+                <ClipboardCheck size={16} /> Cycle count / Reconcile
+              </button>
+            )}
             <button
               className="button button-subtle"
               onClick={exportReorderCsv}
@@ -1561,9 +2706,14 @@ function InventoryPage({
               <ArrowDownRight size={16} /> Reorder CSV ({lowStockItems.length})
             </button>
             {canEdit && (
-              <button className="button button-primary" onClick={() => setModal(true)}>
-                <PackagePlus size={17} /> Add stock item
-              </button>
+              <>
+                <button type="button" className="button button-subtle" onClick={() => setImportOpen(true)}>
+                  <Upload size={15} /> Import CSV
+                </button>
+                <button className="button button-primary" onClick={() => setModal(true)}>
+                  <PackagePlus size={17} /> Add stock item
+                </button>
+              </>
             )}
           </>
         }
@@ -1595,7 +2745,7 @@ function InventoryPage({
                 <input
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
-                  placeholder="Search stock by name or SKU"
+                  placeholder="Search stock by name, SKU, or supplier"
                 />
               </div>
               <div className="segmented" role="tablist" aria-label="Stock filter">
@@ -1632,7 +2782,7 @@ function InventoryPage({
           </span>
         </div>
         <span className="low-stock-summary tabular-nums">
-          <i /> {lowStockItems.length} below minimum threshold
+          {lowStockItems.length} below minimum threshold
         </span>
       </div>
 
@@ -1644,6 +2794,7 @@ function InventoryPage({
                 <th>ITEM</th>
                 <th>CATEGORY</th>
                 <th>LOCATION</th>
+                <th>SUPPLIER</th>
                 <th>ON HAND</th>
                 <th>MINIMUM</th>
                 <th>STOCK LEVEL</th>
@@ -1666,13 +2817,13 @@ function InventoryPage({
                   </td>
                   <td>{item.categoryName}</td>
                   <td>{item.locationName}</td>
+                  <td>{item.supplier || <span className="muted">—</span>}</td>
                   <td className="tabular-nums">
                     <b>{item.quantity}</b> <span className="muted">{item.unit}</span>
                   </td>
                   <td className="tabular-nums">{item.minimumQuantity}</td>
                   <td>
                     <span className={`stock-label ${item.isLowStock ? 'stock-low' : 'stock-ok'}`}>
-                      <i />
                       {item.isLowStock ? 'Reorder soon' : 'In stock'}
                     </span>
                   </td>
@@ -1682,7 +2833,7 @@ function InventoryPage({
                         className="button button-small button-subtle"
                         onClick={() => setAdjusting(item)}
                       >
-                        Adjust
+                        Restock / Issue
                       </button>
                     </td>
                   )}
@@ -1690,7 +2841,7 @@ function InventoryPage({
               ))}
               {!shown.length && (
                 <tr>
-                  <td colSpan={canEdit ? 7 : 6}>
+                  <td colSpan={canEdit ? 8 : 7}>
                     <EmptyState
                       text={
                         items.length
@@ -1754,13 +2905,44 @@ function InventoryPage({
         />
       )}
 
-      {adjusting && (
+      {importOpen && (
+        <BulkImportModal
+          kind="inventory"
+          user={user}
+          departments={departments}
+          categories={categories}
+          locations={locations}
+          onClose={() => setImportOpen(false)}
+          onImported={() => {
+            setImportOpen(false)
+            onRefreshLedger()
+          }}
+        />
+      )}
+
+      {reconcileOpen && (
+        <StockReconcileModal
+          user={user}
+          items={items}
+          onClose={() => setReconcileOpen(false)}
+          onReconciled={() => {
+            setReconcileOpen(false)
+            onRefreshLedger()
+          }}
+        />
+      )}
+
+      {activeAdjustItem && (
         <AdjustStockModal
           user={user}
-          item={adjusting}
-          onClose={() => setAdjusting(null)}
+          item={activeAdjustItem}
+          onClose={() => {
+            setAdjusting(null)
+            onClearExternalFocus()
+          }}
           onSaved={() => {
             setAdjusting(null)
+            onClearExternalFocus()
             onRefreshLedger()
           }}
         />
@@ -1992,12 +3174,18 @@ function LocationsPage({
   departments,
   locations,
   categories,
+  assets,
+  inventory,
+  onInspectAsset,
   onRefresh,
 }: {
   user: User
   departments: Department[]
   locations: Location[]
   categories: Category[]
+  assets: Asset[]
+  inventory: InventoryItem[]
+  onInspectAsset: (asset: Asset) => void
   onRefresh: () => void
 }) {
   const canEdit = ['super_admin', 'departmental_admin', 'inventory_officer'].includes(user.role)
@@ -2006,8 +3194,37 @@ function LocationsPage({
   const [locRoom, setLocRoom] = useState('')
   const [locDeptId, setLocDeptId] = useState(user.departmentId || departments[0]?.id || '')
   const [catName, setCatName] = useState('')
+  const [selectedLocId, setSelectedLocId] = useState<string>(locations[0]?.id ?? '')
+  const [roomSearch, setRoomSearch] = useState('')
+  const [auditingLocation, setAuditingLocation] = useState<Location | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+
+  const effectiveSelectedLoc =
+    locations.find((l) => l.id === selectedLocId) ?? locations[0] ?? null
+
+  const filteredLocations = useMemo(() => {
+    const q = roomSearch.trim().toLowerCase()
+    if (!q) return locations
+    return locations.filter((l) =>
+      `${l.name} ${l.building} ${l.room}`.toLowerCase().includes(q),
+    )
+  }, [locations, roomSearch])
+
+  const inspectorAssets = useMemo(
+    () =>
+      effectiveSelectedLoc
+        ? assets.filter((a) => a.locationId === effectiveSelectedLoc.id && a.status !== 'disposed')
+        : [],
+    [assets, effectiveSelectedLoc],
+  )
+  const inspectorStock = useMemo(
+    () =>
+      effectiveSelectedLoc
+        ? inventory.filter((i) => i.locationId === effectiveSelectedLoc.id)
+        : [],
+    [effectiveSelectedLoc, inventory],
+  )
 
   async function handleAddLocation(event: FormEvent) {
     event.preventDefault()
@@ -2015,7 +3232,7 @@ function LocationsPage({
     setBusy(true)
     setError('')
     try {
-      await createLocation(user, {
+      const created = await createLocation(user, {
         name: locName,
         building: locBuilding,
         room: locRoom,
@@ -2024,6 +3241,7 @@ function LocationsPage({
       setLocName('')
       setLocBuilding('')
       setLocRoom('')
+      setSelectedLocId(created.id)
       onRefresh()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Location could not be saved.')
@@ -2051,21 +3269,32 @@ function LocationsPage({
   return (
     <>
       <PageHeading
-        eyebrow="FACILITIES & TAXONOMY"
+        eyebrow="EQUIPMENT LOCATOR & FACILITIES"
         title="Locations & Units"
-        description="Organize storage rooms, laboratories, buildings, and equipment categories."
+        description="Locate where equipment is physically stationed by building and room, run physical cycle-count audits, and manage categories."
       />
 
       {error && <div className="error-banner">{error}</div>}
 
-      <div className="admin-grid">
+      <div className="locator-split">
         <section className="panel admin-card">
           <div className="panel-heading">
             <div>
-              <h3>Rooms & storage locations</h3>
-              <p>Physical places where departmental equipment and supplies live</p>
+              <h3>Rooms & storage directory</h3>
+              <p>Select a lab or storage room to inspect equipment inside</p>
             </div>
+            <span className="result-count">{filteredLocations.length} rooms</span>
           </div>
+
+          <div className="search-field" style={{ width: '100%', marginTop: '12px' }}>
+            <Search size={15} />
+            <input
+              value={roomSearch}
+              onChange={(e) => setRoomSearch(e.target.value)}
+              placeholder="Find building, lab, or room #"
+            />
+          </div>
+
           {canEdit && (
             <form className="admin-inline-form" onSubmit={handleAddLocation}>
               <input
@@ -2100,59 +3329,181 @@ function LocationsPage({
               </button>
             </form>
           )}
-          <div className="admin-list">
-            {locations.map((loc) => (
-              <div className="admin-list-row" key={loc.id}>
-                <span className="admin-list-row-main">
-                  <MapPin size={15} />
-                  <span>
-                    <b>{loc.name}</b>{' '}
-                    <small>
-                      {[loc.building, loc.room ? `Room ${loc.room}` : ''].filter(Boolean).join(' · ')}
-                    </small>
+          <div className="admin-list" style={{ maxHeight: '360px' }}>
+            {filteredLocations.map((loc) => {
+              const roomAssetCount = assets.filter((a) => a.locationId === loc.id && a.status !== 'disposed').length
+              const roomStockCount = inventory.filter((i) => i.locationId === loc.id).length
+              const deptCode = departments.find((d) => d.id === loc.departmentId)?.code ?? ''
+              const isSelected = effectiveSelectedLoc?.id === loc.id
+              return (
+                <div
+                  className={`admin-list-row clickable-row ${isSelected ? 'locator-row-active' : ''}`}
+                  key={loc.id}
+                  onClick={() => setSelectedLocId(loc.id)}
+                >
+                  <span className="admin-list-row-main">
+                    <MapPin size={15} />
+                    <span>
+                      <b>{loc.name}</b>{' '}
+                      <small className="tabular-nums">
+                        {[
+                          loc.building,
+                          loc.room ? `Room ${loc.room}` : '',
+                          deptCode,
+                          `${roomAssetCount} assets`,
+                          `${roomStockCount} SKUs`,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </small>
+                    </span>
                   </span>
-                </span>
-                <small>{departments.find((d) => d.id === loc.departmentId)?.code ?? ''}</small>
-              </div>
-            ))}
-            {!locations.length && <EmptyState text="No locations recorded yet." />}
+                  {canEdit && (
+                    <button
+                      type="button"
+                      className="button button-subtle button-small"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setAuditingLocation(loc)
+                      }}
+                    >
+                      <ClipboardCheck size={13} /> Audit
+                    </button>
+                  )}
+                </div>
+              )
+            })}
+            {!filteredLocations.length && <EmptyState text="No locations match your search." />}
           </div>
         </section>
 
-        <section className="panel admin-card">
-          <div className="panel-heading">
-            <div>
-              <h3>Equipment & stock categories</h3>
-              <p>Standardized classifications across your inventory</p>
-            </div>
-          </div>
-          {canEdit && (
-            <form className="admin-inline-form" onSubmit={handleAddCategory}>
-              <input
-                value={catName}
-                onChange={(e) => setCatName(e.target.value)}
-                placeholder="New category (e.g. Audio Visual)"
-                required
-                minLength={2}
-              />
-              <button className="button button-primary" disabled={busy || catName.trim().length < 2}>
-                <Plus size={15} /> Add
-              </button>
-            </form>
-          )}
-          <div className="admin-list">
-            {categories.map((cat) => (
-              <div className="admin-list-row" key={cat.id}>
-                <span className="admin-list-row-main">
-                  <Tag size={15} />
-                  <b>{cat.name}</b>
-                </span>
+        <section className="panel locator-inspector">
+          {effectiveSelectedLoc ? (
+            <>
+              <div className="panel-heading">
+                <div>
+                  <div className="eyebrow">ROOM EQUIPMENT INSPECTOR</div>
+                  <h3 style={{ marginTop: '4px' }}>{effectiveSelectedLoc.name}</h3>
+                  <p>
+                    {[
+                      effectiveSelectedLoc.building,
+                      effectiveSelectedLoc.room ? `Room ${effectiveSelectedLoc.room}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') || 'Department facility'}
+                  </p>
+                </div>
+                {canEdit && (
+                  <button
+                    type="button"
+                    className="button button-primary button-small"
+                    onClick={() => setAuditingLocation(effectiveSelectedLoc)}
+                  >
+                    <ClipboardCheck size={14} /> Verify room cycle count
+                  </button>
+                )}
               </div>
-            ))}
-            {!categories.length && <EmptyState text="No categories recorded yet." />}
-          </div>
+
+              <div className="detail-history-title" style={{ marginTop: '14px' }}>
+                Stationed equipment ({inspectorAssets.length})
+              </div>
+              <div className="admin-list" style={{ maxHeight: '230px' }}>
+                {inspectorAssets.map((asset) => (
+                  <div
+                    key={asset.id}
+                    className="admin-list-row clickable-row"
+                    onClick={() => onInspectAsset(asset)}
+                  >
+                    <span className="admin-list-row-main">
+                      <Tag size={14} />
+                      <span>
+                        <b>{asset.name}</b>{' '}
+                        <small className="mono">
+                          {asset.assetTag}
+                          {asset.assignedToName ? ` · Held by ${asset.assignedToName}` : ''}
+                        </small>
+                      </span>
+                    </span>
+                    <StatusPill value={asset.status} />
+                  </div>
+                ))}
+                {!inspectorAssets.length && (
+                  <EmptyState text="No equipment stationed in this room yet." />
+                )}
+              </div>
+
+              <div className="detail-history-title" style={{ marginTop: '14px' }}>
+                Consumable stock in room ({inspectorStock.length})
+              </div>
+              <div className="admin-list" style={{ maxHeight: '140px' }}>
+                {inspectorStock.map((item) => (
+                  <div key={item.id} className="admin-list-row">
+                    <span className="admin-list-row-main">
+                      <Boxes size={14} />
+                      <span>
+                        <b>{item.name}</b> <small className="mono">{item.sku}</small>
+                      </span>
+                    </span>
+                    <span className={`tabular-nums ${item.isLowStock ? 'stock-low' : 'stock-ok'}`}>
+                      {item.quantity} {item.unit}
+                    </span>
+                  </div>
+                ))}
+                {!inspectorStock.length && (
+                  <p className="muted" style={{ fontSize: '12px', margin: '6px 0' }}>
+                    No consumable stock stored in this room.
+                  </p>
+                )}
+              </div>
+            </>
+          ) : (
+            <EmptyState text="Select a room on the left to inspect stationed equipment." />
+          )}
         </section>
       </div>
+
+      <section className="panel admin-card">
+        <div className="panel-heading">
+          <div>
+            <h3>Equipment & stock categories</h3>
+            <p>Standardized classifications across your inventory</p>
+          </div>
+        </div>
+        {canEdit && (
+          <form className="admin-inline-form" onSubmit={handleAddCategory}>
+            <input
+              value={catName}
+              onChange={(e) => setCatName(e.target.value)}
+              placeholder="New category (e.g. Audio Visual)"
+              required
+              minLength={2}
+            />
+            <button className="button button-primary" disabled={busy || catName.trim().length < 2}>
+              <Plus size={15} /> Add
+            </button>
+          </form>
+        )}
+        <div className="admin-list">
+          {categories.map((cat) => (
+            <div className="admin-list-row" key={cat.id}>
+              <span className="admin-list-row-main">
+                <Tag size={15} />
+                <b>{cat.name}</b>
+              </span>
+            </div>
+          ))}
+          {!categories.length && <EmptyState text="No categories recorded yet." />}
+        </div>
+      </section>
+
+      {auditingLocation && (
+        <RoomAuditModal
+          location={auditingLocation}
+          assets={assets}
+          user={user}
+          onClose={() => setAuditingLocation(null)}
+        />
+      )}
     </>
   )
 }
@@ -2161,15 +3512,19 @@ function AdminPage({
   user,
   departments,
   users,
-  bootstrapSeeded,
+  seeding,
+  scrapeSummary,
   onSeed,
+  onSignOut,
   onRefresh,
 }: {
   user: User
   departments: Department[]
   users: DirectoryUser[]
-  bootstrapSeeded: boolean
+  seeding: boolean
+  scrapeSummary: OnlineScrapeSummary | null
   onSeed: () => Promise<void>
+  onSignOut: () => Promise<void>
   onRefresh: () => void
 }) {
   const [departmentName, setDepartmentName] = useState('')
@@ -2178,7 +3533,32 @@ function AdminPage({
   const [busy, setBusy] = useState(false)
 
   if (!user.isAdmin) {
-    return <EmptyState text="You do not have access to the Admin panel." />
+    return (
+      <>
+        <PageHeading
+          eyebrow="ADMINISTRATION"
+          title="Admin panel"
+          description="Department administration, role assignment, and member access control."
+        />
+        <section className="panel" style={{ padding: '24px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '8px' }}>
+            <ShieldCheck size={18} style={{ color: '#7664dd' }} />
+            <h3 style={{ margin: 0, fontSize: '14px', color: '#2e2d3e' }}>Restricted to designated administrator</h3>
+          </div>
+          <p className="muted" style={{ fontSize: '12px', margin: '0 0 14px' }}>
+            You are signed in as <b>{user.email || user.fullName}</b> ({roleLabels[user.role] ?? user.role}). Only{' '}
+            <b>{ADMIN_EMAIL}</b> has access to the Admin panel.
+          </p>
+          <button
+            type="button"
+            className="button button-subtle"
+            onClick={() => void onSignOut()}
+          >
+            <LogOut size={15} /> Sign out to use Admin Login
+          </button>
+        </section>
+      </>
+    )
   }
 
   async function handleCreateDepartment(event: FormEvent) {
@@ -2224,13 +3604,29 @@ function AdminPage({
         title="Admin panel"
         description="Manage academic departments, workspace roles, and account permissions."
         action={
-          !bootstrapSeeded ? (
-            <button className="button button-subtle" onClick={() => void onSeed()}>
-              <Sparkles size={15} /> Initialize starter data
-            </button>
-          ) : undefined
+          <button
+            type="button"
+            className="button button-subtle"
+            disabled={seeding}
+            onClick={() => void onSeed()}
+          >
+            <Database size={15} /> {seeding ? 'Scraping online LASU assets…' : 'Sync online LASU assets'}
+          </button>
         }
       />
+
+      {scrapeSummary && (
+        <div className="bootstrap-banner">
+          <div>
+            <h3>Online university catalog synced ({scrapeSummary.universityName})</h3>
+            <p>
+              Campuses: {scrapeSummary.campuses.join(' · ')} — Added {scrapeSummary.createdDepartmentsCount} departments,{' '}
+              {scrapeSummary.createdLocationsCount} locations, {scrapeSummary.createdAssetsCount} assets, and{' '}
+              {scrapeSummary.createdInventoryCount} inventory SKUs ({scrapeSummary.liveSourcesReached}/{scrapeSummary.liveSourcesAttempted} live web sources reached).
+            </p>
+          </div>
+        </div>
+      )}
 
       {error && <div className="error-banner">{error}</div>}
 
@@ -2331,10 +3727,11 @@ function AdminPage({
                     disabled={account.uid === user.uid}
                     onChange={(e) => void handleUserUpdate(account, { role: e.target.value as UserRole })}
                   >
-                    <option value="super_admin">Super administrator</option>
+                    {account.role === 'super_admin' && <option value="super_admin">Super administrator</option>}
                     <option value="departmental_admin">Department administrator</option>
                     <option value="inventory_officer">Inventory officer</option>
                     <option value="staff_member">Staff member</option>
+                    <option value="student">Student</option>
                     <option value="auditor">Read-only auditor</option>
                   </select>
                 </td>
@@ -2386,17 +3783,33 @@ function AdminPage({
 
 function ActivityPage({ rows }: { rows: ActivityRecord[] }) {
   const [search, setSearch] = useState('')
+  const [eventGroup, setEventGroup] = useState<'all' | 'custody' | 'relocation' | 'incidents' | 'stock' | 'requests'>('all')
 
   const shown = useMemo(() => {
-    if (!search.trim()) return rows
-    const q = search.toLowerCase()
-    return rows.filter(
-      (r) =>
-        r.details.toLowerCase().includes(q) ||
-        r.actorName.toLowerCase().includes(q) ||
-        r.entityType.toLowerCase().includes(q),
-    )
-  }, [rows, search])
+    return rows.filter((r) => {
+      if (eventGroup === 'custody' && !['asset.checked_out', 'asset.returned'].includes(r.action)) return false
+      if (eventGroup === 'relocation' && r.action !== 'asset.relocated') return false
+      if (
+        eventGroup === 'incidents' &&
+        !['asset.flagged_missing', 'asset.flagged_damaged', 'asset.maintenance_started', 'asset.serviced', 'asset.disposed', 'asset.recovered', 'asset.discrepancy'].includes(r.action)
+      ) {
+        return false
+      }
+      if (eventGroup === 'stock' && r.entityType !== 'inventory_item') return false
+      if (eventGroup === 'requests' && r.entityType !== 'request' && r.action !== 'asset.verified') return false
+
+      if (search.trim()) {
+        const q = search.toLowerCase()
+        const match =
+          r.details.toLowerCase().includes(q) ||
+          r.actorName.toLowerCase().includes(q) ||
+          r.entityType.toLowerCase().includes(q) ||
+          r.action.toLowerCase().includes(q)
+        if (!match) return false
+      }
+      return true
+    })
+  }, [eventGroup, rows, search])
 
   function exportActivityCsv() {
     downloadCsv(
@@ -2409,9 +3822,9 @@ function ActivityPage({ rows }: { rows: ActivityRecord[] }) {
   return (
     <>
       <PageHeading
-        eyebrow="AUDIT TRAIL"
+        eyebrow="ACCOUNTABILITY AUDIT TRAIL"
         title="Activity log"
-        description="Immutable history of equipment custody, stock changes, and approvals."
+        description="Immutable, actor-stamped history of custody transfers, room relocations, damage/missing incidents, stock reconciliations, and approvals."
         action={
           <button className="button button-subtle" onClick={exportActivityCsv} disabled={!shown.length}>
             <ArrowDownRight size={16} /> Export audit CSV
@@ -2420,13 +3833,34 @@ function ActivityPage({ rows }: { rows: ActivityRecord[] }) {
       />
 
       <div className="toolbar">
-        <div className="search-field">
-          <Search size={16} />
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filter audit events by actor or details"
-          />
+        <div className="toolbar-left">
+          <div className="search-field">
+            <Search size={16} />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter audit events by actor, tag, or details"
+            />
+          </div>
+          <div className="segmented" role="tablist" aria-label="Audit event category">
+            {[
+              { id: 'all', label: 'All events' },
+              { id: 'custody', label: 'Custody' },
+              { id: 'relocation', label: 'Relocations' },
+              { id: 'incidents', label: 'Damage & Missing' },
+              { id: 'stock', label: 'Stock & Audits' },
+              { id: 'requests', label: 'Approvals' },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                className={eventGroup === tab.id ? 'seg-active' : ''}
+                onClick={() => setEventGroup(tab.id as typeof eventGroup)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
         <span className="result-count">{shown.length} events</span>
       </div>
@@ -2680,6 +4114,7 @@ function InventoryModal({
         minimumQuantity: values.minimumQuantity,
         unit: values.unit,
         unitCost: values.unitCost === '' || values.unitCost === undefined ? null : Number(values.unitCost),
+        supplier: values.supplier || '',
       })
       onSaved()
     } catch (err) {
@@ -2740,6 +4175,9 @@ function InventoryModal({
           <Field label="Unit cost (USD, optional)">
             <input type="number" min="0" step="0.01" {...register('unitCost')} placeholder="0.00" />
           </Field>
+          <Field label="Supplier / vendor (optional)">
+            <input {...register('supplier')} placeholder="e.g. Campus Central Stores" />
+          </Field>
         </div>
         {error && <div className="form-error">{error}</div>}
         <div className="modal-actions">
@@ -2766,7 +4204,8 @@ function AdjustStockModal({
   onClose: () => void
   onSaved: () => void
 }) {
-  const [quantity, setQuantity] = useState('')
+  const [direction, setDirection] = useState<'restock' | 'issue'>('restock')
+  const [amount, setAmount] = useState('1')
   const [reason, setReason] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -2774,9 +4213,15 @@ function AdjustStockModal({
   async function submit(event: FormEvent) {
     event.preventDefault()
     setError('')
+    const numeric = Math.abs(Math.trunc(Number(amount)))
+    if (!numeric || Number.isNaN(numeric)) {
+      setError('Enter a valid quantity of 1 or more.')
+      return
+    }
+    const delta = direction === 'restock' ? numeric : -numeric
     setBusy(true)
     try {
-      await adjustInventoryStock(user, item, Number(quantity), reason)
+      await adjustInventoryStock(user, item, delta, reason)
       onSaved()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Adjustment failed.')
@@ -2786,30 +4231,52 @@ function AdjustStockModal({
   }
 
   return (
-    <Modal title="Adjust stock" onClose={onClose}>
+    <Modal title="Restock or issue supplies" onClose={onClose}>
       <form className="modal-form" onSubmit={submit}>
         <p className="muted modal-intro">
           {item.name} · current balance{' '}
           <b className="tabular-nums">
             {item.quantity} {item.unit}
           </b>
+          {item.supplier ? ` · Supplier: ${item.supplier}` : ''}
         </p>
-        <Field label="Change in quantity">
+        <div className="segmented" role="tablist" aria-label="Stock movement type">
+          <button
+            type="button"
+            className={direction === 'restock' ? 'seg-active' : ''}
+            onClick={() => setDirection('restock')}
+          >
+            Restock (+)
+          </button>
+          <button
+            type="button"
+            className={direction === 'issue' ? 'seg-active' : ''}
+            onClick={() => setDirection('issue')}
+          >
+            Issue / Consume (-)
+          </button>
+        </div>
+        <Field label={direction === 'restock' ? `Quantity received (${item.unit})` : `Quantity issued (${item.unit})`}>
           <input
             type="number"
+            min="1"
+            max={direction === 'issue' ? Math.max(1, item.quantity) : undefined}
             required
-            value={quantity}
-            onChange={(event) => setQuantity(event.target.value)}
-            placeholder="Positive to restock, minus sign for stock out"
+            value={amount}
+            onChange={(event) => setAmount(event.target.value)}
           />
         </Field>
-        <Field label="Reason">
+        <Field label="Reason / reference">
           <input
             required
             minLength={3}
             value={reason}
             onChange={(event) => setReason(event.target.value)}
-            placeholder="e.g. Received PO #204 or Issued to Chemistry Lab"
+            placeholder={
+              direction === 'restock'
+                ? 'e.g. Received PO #204 from vendor'
+                : 'e.g. Issued to Systems Lab for midterm setup'
+            }
           />
         </Field>
         {error && <div className="form-error">{error}</div>}
@@ -2818,7 +4285,7 @@ function AdjustStockModal({
             Cancel
           </button>
           <button className="button button-primary" disabled={busy}>
-            {busy ? 'Saving…' : 'Record adjustment'}
+            {busy ? 'Saving…' : direction === 'restock' ? 'Record restock' : 'Record stock issue'}
           </button>
         </div>
       </form>
@@ -2830,17 +4297,21 @@ function RequestModal({
   user,
   assets,
   items,
+  initialKind = 'asset',
+  initialSubjectId = '',
   onClose,
   onSaved,
 }: {
   user: User
   assets: Asset[]
   items: InventoryItem[]
+  initialKind?: 'asset' | 'inventory' | 'maintenance' | 'return'
+  initialSubjectId?: string
   onClose: () => void
   onSaved: () => void
 }) {
-  const [kind, setKind] = useState<'asset' | 'inventory' | 'maintenance' | 'return'>('asset')
-  const [subjectId, setSubjectId] = useState('')
+  const [kind, setKind] = useState<'asset' | 'inventory' | 'maintenance' | 'return'>(initialKind)
+  const [subjectId, setSubjectId] = useState(initialSubjectId)
   const [quantity, setQuantity] = useState('1')
   const [note, setNote] = useState('')
   const [error, setError] = useState('')
@@ -3002,7 +4473,6 @@ function Modal({
 function StatusPill({ value }: { value: string }) {
   return (
     <span className={`status-pill status-${value.replaceAll('_', '-')}`}>
-      <i />
       {value.replaceAll('_', ' ')}
     </span>
   )

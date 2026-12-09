@@ -36,17 +36,11 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return isVerified() && (
-        request.auth.token.email == 'kingyomite6@gmail.com' ||
-        request.auth.token.email == 'kingyomi50@gmail.com'
-      );
+      return isSignedIn() && request.auth.token.email == 'kingyomi50@gmail.com';
     }
 
     function isAdmin() {
-      return isVerified() && (
-        isBootstrappedAdmin() ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isBootstrappedAdmin();
     }
 
     function userDocExists() {
@@ -85,7 +79,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['uid', 'fullName', 'role', 'departmentId', 'departmentName', 'isActive', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
         && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
-        && data.role in ['super_admin', 'departmental_admin', 'inventory_officer', 'staff_member', 'auditor']
+        && data.role in ['super_admin', 'departmental_admin', 'inventory_officer', 'staff_member', 'student', 'auditor']
         && data.departmentId is string && data.departmentId.size() <= 64
         && data.departmentName is string && data.departmentName.size() <= 120
         && data.isActive is bool
@@ -136,6 +130,7 @@ service cloud.firestore {
           'assetTag', 'name', 'categoryId', 'categoryName', 'locationId', 'locationName',
           'departmentId', 'status', 'condition', 'assignedToId', 'assignedToName',
           'purchaseDate', 'purchaseCost', 'warrantyExpiry', 'serialNumber', 'notes',
+          'dueDate', 'lastAuditedAt', 'lastAuditedBy',
           'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.assetTag is string && data.assetTag.size() >= 2 && data.assetTag.size() <= 64
@@ -154,6 +149,9 @@ service cloud.firestore {
         && (data.warrantyExpiry == null || (data.warrantyExpiry is string && data.warrantyExpiry.size() <= 32))
         && (data.serialNumber == null || (data.serialNumber is string && data.serialNumber.size() <= 120))
         && data.notes is string && data.notes.size() <= 2000
+        && (!('dueDate' in data) || data.dueDate == null || (data.dueDate is string && data.dueDate.size() <= 32))
+        && (!('lastAuditedAt' in data) || data.lastAuditedAt == null || (data.lastAuditedAt is string && data.lastAuditedAt.size() <= 32))
+        && (!('lastAuditedBy' in data) || data.lastAuditedBy == null || (data.lastAuditedBy is string && data.lastAuditedBy.size() <= 120))
         && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -167,7 +165,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'sku', 'name', 'categoryId', 'categoryName', 'locationId', 'locationName',
-          'departmentId', 'quantity', 'minimumQuantity', 'unit', 'unitCost',
+          'departmentId', 'quantity', 'minimumQuantity', 'unit', 'unitCost', 'supplier',
           'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.sku is string && data.sku.size() >= 2 && data.sku.size() <= 64
@@ -181,6 +179,7 @@ service cloud.firestore {
         && data.minimumQuantity is int && data.minimumQuantity >= 0
         && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 32
         && (data.unitCost == null || ((data.unitCost is int || data.unitCost is float) && data.unitCost >= 0))
+        && (!('supplier' in data) || (data.supplier is string && data.supplier.size() <= 120))
         && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -279,7 +278,7 @@ service cloud.firestore {
         isAdmin() ||
         (isActiveUser() && resource.data.departmentId == currentUser().departmentId)
       );
-      allow create: if isValidId(userId) && isVerified() && isOwner(userId)
+      allow create: if isValidId(userId) && (isVerified() || isAdmin()) && isOwner(userId)
         && isValidUserPublic(incoming())
         && incoming().uid == request.auth.uid
         && incoming().createdAt == request.time
@@ -287,9 +286,9 @@ service cloud.firestore {
         && (incoming().departmentId == '' || existsAfter(/databases/$(database)/documents/departments/$(incoming().departmentId)))
         && (
           isAdmin() ||
-          (incoming().role == 'staff_member' && incoming().isActive == true)
+          (incoming().role in ['staff_member', 'student'] && incoming().isActive == true)
         );
-      allow update: if isValidId(userId) && isVerified() && isValidUserPublic(incoming())
+      allow update: if isValidId(userId) && (isVerified() || isAdmin()) && isValidUserPublic(incoming())
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
@@ -297,6 +296,7 @@ service cloud.firestore {
         && (
           (
             isAdmin() &&
+            (incoming().role != 'super_admin' || userId == request.auth.uid) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'role', 'departmentId', 'departmentName', 'isActive', 'updatedAt'])
           ) ||
           (
@@ -310,7 +310,7 @@ service cloud.firestore {
 
       match /private/info {
         allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-        allow create, update: if isValidId(userId) && isVerified() && isOwner(userId)
+        allow create, update: if isValidId(userId) && (isVerified() || isAdmin()) && isOwner(userId)
           && isValidUserPrivate(incoming())
           && incoming().updatedAt == request.time;
         allow delete: if false;
@@ -384,7 +384,8 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly([
             'assetTag', 'name', 'categoryId', 'categoryName', 'locationId', 'locationName',
             'status', 'condition', 'assignedToId', 'assignedToName',
-            'purchaseDate', 'purchaseCost', 'warrantyExpiry', 'serialNumber', 'notes', 'updatedAt'
+            'purchaseDate', 'purchaseCost', 'warrantyExpiry', 'serialNumber', 'notes',
+            'dueDate', 'lastAuditedAt', 'lastAuditedBy', 'updatedAt'
           ])
         );
       allow delete: if isValidId(assetId) && isAdmin();
@@ -416,7 +417,7 @@ service cloud.firestore {
           isAdmin() ||
           incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'categoryId', 'categoryName', 'locationId', 'locationName',
-            'quantity', 'minimumQuantity', 'unit', 'unitCost', 'updatedAt'
+            'quantity', 'minimumQuantity', 'unit', 'unitCost', 'supplier', 'updatedAt'
           ])
         );
       allow delete: if isValidId(itemId) && isAdmin();
@@ -442,7 +443,7 @@ service cloud.firestore {
         (
           isActiveUser() &&
           existing().departmentId == currentUser().departmentId &&
-          (currentUser().role != 'staff_member' || existing().requesterId == request.auth.uid)
+          (!(currentUser().role in ['staff_member', 'student']) || existing().requesterId == request.auth.uid)
         )
       );
       allow list: if isSignedIn() && (
@@ -450,11 +451,13 @@ service cloud.firestore {
         (
           isActiveUser() &&
           resource.data.departmentId == currentUser().departmentId &&
-          (currentUser().role != 'staff_member' || resource.data.requesterId == request.auth.uid)
+          (!(currentUser().role in ['staff_member', 'student']) || resource.data.requesterId == request.auth.uid)
         )
       );
-      allow create: if isValidId(requestId) && isActiveUser()
-        && currentUser().role != 'auditor'
+      allow create: if isValidId(requestId) && (
+          isAdmin() ||
+          (isActiveUser() && currentUser().role != 'auditor')
+        )
         && isValidAssetRequest(incoming())
         && incoming().requesterId == request.auth.uid
         && incoming().status == 'pending'
@@ -486,7 +489,7 @@ service cloud.firestore {
         isAdmin() ||
         (isActiveUser() && resource.data.departmentId == currentUser().departmentId)
       );
-      allow create: if isValidId(logId) && isActiveUser() && isValidActivityLog(incoming())
+      allow create: if isValidId(logId) && (isAdmin() || isActiveUser()) && isValidActivityLog(incoming())
         && incoming().actorId == request.auth.uid
         && incoming().createdAt == request.time
         && isDepartmentMember(incoming().departmentId);

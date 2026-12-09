@@ -1,5 +1,8 @@
 {
   "name": "UniTrack",
   "description": "Departmental inventory and asset tracking, with clear accountability.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
