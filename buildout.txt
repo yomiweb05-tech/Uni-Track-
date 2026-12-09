@@ -1,0 +1,17 @@
+
+> uni-track@0.0.0 build
+> tsc -b && vite build
+
+[36mvite v8.4.2 [32mbuilding client environment for production...[36m[39m
+transforming...
+
+/student.jpg referenced in /student.jpg didn't resolve at build time, it will remain unchanged to be resolved at runtime
+✓ 2978 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                            0.64 kB │ gzip:   0.37 kB
+dist/assets/index-CAfVa5FO.css            23.10 kB │ gzip:   6.27 kB
+dist/assets/DashboardCharts-MN1Ocaln.js  438.58 kB │ gzip: 124.00 kB
+dist/assets/index-BzQz4LSe.js            482.56 kB │ gzip: 151.28 kB
+
+[32m✓ built in 1.90s[39m

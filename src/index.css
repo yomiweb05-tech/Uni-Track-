@@ -1,0 +1,22 @@
+@import "tailwindcss";
+@import "./styles.css";
+
+:root {
+  font-family: 'Segoe UI', sans-serif;
+  color: #242435;
+  background: #f7f7fa;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-optical-sizing: auto;
+  font-weight: 400;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 360px; min-height: 100vh; }
+button, input, select, textarea { font: inherit; }
+button { cursor: pointer; }
+
+.login-student-image { display: none; }
+.login-art { background: linear-gradient(145deg, #594cb1df 0%, #7462d3d9 55%, #8b7ae3eb 100%), url("/student.jpg") center/cover no-repeat; }

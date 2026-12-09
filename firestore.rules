@@ -1,0 +1,506 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Primitives
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'kingyomite6@gmail.com' ||
+        request.auth.token.email == 'kingyomi50@gmail.com'
+      );
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        isBootstrappedAdmin() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function userDocExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUser() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isVerified() && userDocExists() && currentUser().isActive == true;
+    }
+
+    function isWriter() {
+      return isAdmin() || (
+        isActiveUser() &&
+        currentUser().role in ['super_admin', 'departmental_admin', 'inventory_officer']
+      );
+    }
+
+    function isDepartmentMember(deptId) {
+      return isAdmin() || (
+        isActiveUser() &&
+        deptId is string &&
+        deptId.size() > 0 &&
+        currentUser().departmentId == deptId
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidUserPublic(data) {
+      return data.keys().hasAll(['uid', 'fullName', 'role', 'departmentId', 'departmentName', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'fullName', 'role', 'departmentId', 'departmentName', 'isActive', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.role in ['super_admin', 'departmental_admin', 'inventory_officer', 'staff_member', 'auditor']
+        && data.departmentId is string && data.departmentId.size() <= 64
+        && data.departmentName is string && data.departmentName.size() <= 120
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(data) {
+      return data.keys().hasAll(['email', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'updatedAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 255
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDepartment(data) {
+      return data.keys().hasAll(['name', 'code', 'createdAt'])
+        && data.keys().hasOnly(['name', 'code', 'createdAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 24
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['name', 'createdAt'])
+        && data.keys().hasOnly(['name', 'createdAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLocation(data) {
+      return data.keys().hasAll(['name', 'building', 'room', 'departmentId', 'createdAt'])
+        && data.keys().hasOnly(['name', 'building', 'room', 'departmentId', 'createdAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.building is string && data.building.size() <= 120
+        && data.room is string && data.room.size() <= 64
+        && isValidId(data.departmentId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAsset(data) {
+      return data.keys().hasAll([
+          'assetTag', 'name', 'categoryId', 'categoryName', 'locationId', 'locationName',
+          'departmentId', 'status', 'condition', 'assignedToId', 'assignedToName',
+          'purchaseDate', 'purchaseCost', 'warrantyExpiry', 'serialNumber', 'notes',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'assetTag', 'name', 'categoryId', 'categoryName', 'locationId', 'locationName',
+          'departmentId', 'status', 'condition', 'assignedToId', 'assignedToName',
+          'purchaseDate', 'purchaseCost', 'warrantyExpiry', 'serialNumber', 'notes',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.assetTag is string && data.assetTag.size() >= 2 && data.assetTag.size() <= 64
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 180
+        && isValidId(data.categoryId)
+        && data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 100
+        && isValidId(data.locationId)
+        && data.locationName is string && data.locationName.size() >= 1 && data.locationName.size() <= 120
+        && isValidId(data.departmentId)
+        && data.status in ['available', 'assigned', 'maintenance', 'damaged', 'disposed', 'missing']
+        && data.condition in ['new', 'good', 'fair', 'poor', 'damaged']
+        && (data.assignedToId == null || (data.assignedToId is string && data.assignedToId.size() <= 128))
+        && (data.assignedToName == null || (data.assignedToName is string && data.assignedToName.size() <= 120))
+        && (data.purchaseDate == null || (data.purchaseDate is string && data.purchaseDate.size() <= 32))
+        && (data.purchaseCost == null || ((data.purchaseCost is int || data.purchaseCost is float) && data.purchaseCost >= 0))
+        && (data.warrantyExpiry == null || (data.warrantyExpiry is string && data.warrantyExpiry.size() <= 32))
+        && (data.serialNumber == null || (data.serialNumber is string && data.serialNumber.size() <= 120))
+        && data.notes is string && data.notes.size() <= 2000
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInventoryItem(data) {
+      return data.keys().hasAll([
+          'sku', 'name', 'categoryId', 'categoryName', 'locationId', 'locationName',
+          'departmentId', 'quantity', 'minimumQuantity', 'unit', 'unitCost',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sku', 'name', 'categoryId', 'categoryName', 'locationId', 'locationName',
+          'departmentId', 'quantity', 'minimumQuantity', 'unit', 'unitCost',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.sku is string && data.sku.size() >= 2 && data.sku.size() <= 64
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 180
+        && isValidId(data.categoryId)
+        && data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 100
+        && isValidId(data.locationId)
+        && data.locationName is string && data.locationName.size() >= 1 && data.locationName.size() <= 120
+        && isValidId(data.departmentId)
+        && data.quantity is int && data.quantity >= 0
+        && data.minimumQuantity is int && data.minimumQuantity >= 0
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 32
+        && (data.unitCost == null || ((data.unitCost is int || data.unitCost is float) && data.unitCost >= 0))
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStockTransaction(data) {
+      return data.keys().hasAll([
+          'inventoryItemId', 'itemName', 'unit', 'departmentId',
+          'quantityChange', 'reason', 'createdBy', 'createdByName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'inventoryItemId', 'itemName', 'unit', 'departmentId',
+          'quantityChange', 'reason', 'createdBy', 'createdByName', 'createdAt'
+        ])
+        && isValidId(data.inventoryItemId)
+        && data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 180
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 32
+        && isValidId(data.departmentId)
+        && data.quantityChange is int && data.quantityChange != 0
+        && data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 240
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAssetRequest(data) {
+      return data.keys().hasAll([
+          'kind', 'requesterId', 'requesterName', 'departmentId', 'assetId', 'inventoryItemId',
+          'subject', 'quantity', 'note', 'reviewNote', 'status', 'reviewedById', 'reviewedByName',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'kind', 'requesterId', 'requesterName', 'departmentId', 'assetId', 'inventoryItemId',
+          'subject', 'quantity', 'note', 'reviewNote', 'status', 'reviewedById', 'reviewedByName',
+          'createdAt', 'updatedAt'
+        ])
+        && data.kind in ['asset', 'inventory', 'maintenance', 'return']
+        && data.requesterId is string && data.requesterId.size() >= 1 && data.requesterId.size() <= 128
+        && data.requesterName is string && data.requesterName.size() >= 1 && data.requesterName.size() <= 120
+        && isValidId(data.departmentId)
+        && (data.assetId == null || isValidId(data.assetId))
+        && (data.inventoryItemId == null || isValidId(data.inventoryItemId))
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 180
+        && data.quantity is int && data.quantity >= 1
+        && data.note is string && data.note.size() <= 1000
+        && data.reviewNote is string && data.reviewNote.size() <= 500
+        && data.status in ['pending', 'approved', 'rejected']
+        && (data.reviewedById == null || (data.reviewedById is string && data.reviewedById.size() <= 128))
+        && (data.reviewedByName == null || (data.reviewedByName is string && data.reviewedByName.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll([
+          'actorId', 'actorName', 'departmentId', 'action', 'entityType', 'entityId', 'details', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'actorId', 'actorName', 'departmentId', 'action', 'entityType', 'entityId', 'details', 'createdAt'
+        ])
+        && data.actorId is string && data.actorId.size() >= 1 && data.actorId.size() <= 128
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+        && isValidId(data.departmentId)
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
+        && data.entityType is string && data.entityType.size() >= 2 && data.entityType.size() <= 40
+        && (data.entityId == null || (data.entityId is string && data.entityId.size() <= 64))
+        && data.details is string && data.details.size() <= 320
+        && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(adminUid) && isAdmin()
+        && incoming().keys().hasAll(['grantedBy', 'createdAt'])
+        && incoming().keys().hasOnly(['grantedBy', 'createdAt'])
+        && incoming().grantedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow delete: if isValidId(adminUid) && isAdmin() && adminUid != request.auth.uid;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && (
+        isOwner(userId) ||
+        isAdmin() ||
+        (isActiveUser() && existing().departmentId == currentUser().departmentId)
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUser() && resource.data.departmentId == currentUser().departmentId)
+      );
+      allow create: if isValidId(userId) && isVerified() && isOwner(userId)
+        && isValidUserPublic(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().departmentId == '' || existsAfter(/databases/$(database)/documents/departments/$(incoming().departmentId)))
+        && (
+          isAdmin() ||
+          (incoming().role == 'staff_member' && incoming().isActive == true)
+        );
+      allow update: if isValidId(userId) && isVerified() && isValidUserPublic(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (incoming().departmentId == '' || existsAfter(/databases/$(database)/documents/departments/$(incoming().departmentId)))
+        && (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'role', 'departmentId', 'departmentName', 'isActive', 'updatedAt'])
+          ) ||
+          (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().isActive == existing().isActive &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'departmentId', 'departmentName', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+
+      match /private/info {
+        allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create, update: if isValidId(userId) && isVerified() && isOwner(userId)
+          && isValidUserPrivate(incoming())
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+    }
+
+    match /departments/{deptId} {
+      allow get: if isValidId(deptId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(deptId) && isAdmin() && isValidDepartment(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(deptId) && isAdmin() && isValidDepartment(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'code']);
+      allow delete: if isValidId(deptId) && isAdmin();
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(categoryId) && isWriter() && isValidCategory(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(categoryId) && isWriter() && isValidCategory(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name']);
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    match /locations/{locationId} {
+      allow get: if isValidId(locationId) && isDepartmentMember(existing().departmentId);
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUser() && resource.data.departmentId == currentUser().departmentId)
+      );
+      allow create: if isValidId(locationId) && isWriter() && isValidLocation(incoming())
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/departments/$(incoming().departmentId))
+        && isDepartmentMember(incoming().departmentId);
+      allow update: if isValidId(locationId) && isWriter() && isValidLocation(incoming())
+        && incoming().departmentId == existing().departmentId
+        && incoming().createdAt == existing().createdAt
+        && isDepartmentMember(existing().departmentId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'building', 'room']);
+      allow delete: if isValidId(locationId) && isAdmin();
+    }
+
+    match /assets/{assetId} {
+      allow get: if isValidId(assetId) && isDepartmentMember(existing().departmentId);
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUser() && resource.data.departmentId == currentUser().departmentId)
+      );
+      allow create: if isValidId(assetId) && isWriter() && isValidAsset(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/departments/$(incoming().departmentId))
+        && existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId))
+        && existsAfter(/databases/$(database)/documents/locations/$(incoming().locationId))
+        && isDepartmentMember(incoming().departmentId);
+      allow update: if isValidId(assetId) && isWriter() && isValidAsset(incoming())
+        && incoming().departmentId == existing().departmentId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId))
+        && existsAfter(/databases/$(database)/documents/locations/$(incoming().locationId))
+        && isDepartmentMember(existing().departmentId)
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'assetTag', 'name', 'categoryId', 'categoryName', 'locationId', 'locationName',
+            'status', 'condition', 'assignedToId', 'assignedToName',
+            'purchaseDate', 'purchaseCost', 'warrantyExpiry', 'serialNumber', 'notes', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(assetId) && isAdmin();
+    }
+
+    match /inventory/{itemId} {
+      allow get: if isValidId(itemId) && isDepartmentMember(existing().departmentId);
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUser() && resource.data.departmentId == currentUser().departmentId)
+      );
+      allow create: if isValidId(itemId) && isWriter() && isValidInventoryItem(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/departments/$(incoming().departmentId))
+        && existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId))
+        && existsAfter(/databases/$(database)/documents/locations/$(incoming().locationId))
+        && isDepartmentMember(incoming().departmentId);
+      allow update: if isValidId(itemId) && isWriter() && isValidInventoryItem(incoming())
+        && incoming().departmentId == existing().departmentId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/categories/$(incoming().categoryId))
+        && existsAfter(/databases/$(database)/documents/locations/$(incoming().locationId))
+        && isDepartmentMember(existing().departmentId)
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'categoryId', 'categoryName', 'locationId', 'locationName',
+            'quantity', 'minimumQuantity', 'unit', 'unitCost', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(itemId) && isAdmin();
+    }
+
+    match /stockTransactions/{txId} {
+      allow get: if isValidId(txId) && isDepartmentMember(existing().departmentId);
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUser() && resource.data.departmentId == currentUser().departmentId)
+      );
+      allow create: if isValidId(txId) && isWriter() && isValidStockTransaction(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/inventory/$(incoming().inventoryItemId))
+        && isDepartmentMember(incoming().departmentId);
+      allow update, delete: if false;
+    }
+
+    match /requests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (
+        isAdmin() ||
+        (
+          isActiveUser() &&
+          existing().departmentId == currentUser().departmentId &&
+          (currentUser().role != 'staff_member' || existing().requesterId == request.auth.uid)
+        )
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (
+          isActiveUser() &&
+          resource.data.departmentId == currentUser().departmentId &&
+          (currentUser().role != 'staff_member' || resource.data.requesterId == request.auth.uid)
+        )
+      );
+      allow create: if isValidId(requestId) && isActiveUser()
+        && currentUser().role != 'auditor'
+        && isValidAssetRequest(incoming())
+        && incoming().requesterId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().reviewedById == null
+        && incoming().reviewedByName == null
+        && incoming().reviewNote == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isDepartmentMember(incoming().departmentId);
+      allow update: if isValidId(requestId) && isWriter() && isValidAssetRequest(incoming())
+        && existing().status == 'pending'
+        && (incoming().status == 'approved' || incoming().status == 'rejected')
+        && incoming().requesterId == existing().requesterId
+        && incoming().departmentId == existing().departmentId
+        && incoming().kind == existing().kind
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().reviewedById == request.auth.uid
+        && isDepartmentMember(existing().departmentId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'reviewedById', 'reviewedByName', 'reviewNote', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /activityLogs/{logId} {
+      allow get: if isValidId(logId) && isDepartmentMember(existing().departmentId);
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUser() && resource.data.departmentId == currentUser().departmentId)
+      );
+      allow create: if isValidId(logId) && isActiveUser() && isValidActivityLog(incoming())
+        && incoming().actorId == request.auth.uid
+        && incoming().createdAt == request.time
+        && isDepartmentMember(incoming().departmentId);
+      allow update, delete: if false;
+    }
+
+    match /meta/{docId} {
+      allow get: if isValidId(docId) && isSignedIn();
+      allow create: if isValidId(docId) && docId == 'bootstrap' && isAdmin()
+        && incoming().keys().hasAll(['seededBy', 'seededAt'])
+        && incoming().keys().hasOnly(['seededBy', 'seededAt'])
+        && incoming().seededBy == request.auth.uid
+        && incoming().seededAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}
