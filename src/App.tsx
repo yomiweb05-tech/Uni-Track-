@@ -1,7 +1,10 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import type { User as FirebaseUser } from 'firebase/auth'
 import {
+  createUserWithEmailAndPassword,
   onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -21,19 +24,27 @@ import {
   ClipboardCheck,
   ClipboardList,
   Database,
+  Eye,
+  EyeOff,
   FileBarChart2,
+  FilePlus2,
   GraduationCap,
   LayoutDashboard,
+  Lock,
   LogOut,
+  MailCheck,
   MapPin,
+  Menu,
   PackagePlus,
   Plus,
   Printer,
   QrCode,
+  RefreshCw,
   Search,
   ShieldCheck,
   Tag,
   Upload,
+  UserCheck,
   Wrench,
   X,
 } from 'lucide-react'
@@ -42,9 +53,11 @@ import type { FormEvent, ReactNode } from 'react'
 import { useForm } from 'react-hook-form'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { z } from 'zod'
+import { AssetAllocationPage } from './components/AssetAllocationPage'
 import { AssetCustodyModal } from './components/AssetCustodyModal'
 import type { CustodyMode } from './components/AssetCustodyModal'
 import { AssetDetailModal } from './components/AssetDetailModal'
+import { AssetRegistrationPage } from './components/AssetRegistrationPage'
 import { AssetTagPrintModal } from './components/AssetTagPrintModal'
 import { BulkImportModal } from './components/BulkImportModal'
 import { CustodyReceiptModal } from './components/CustodyReceiptModal'
@@ -81,6 +94,7 @@ import {
   scrapeAndSeedOnlineUniversityAssets,
   submitRequest,
   toIsoString,
+  verifyAssetInAudit,
 } from './firestoreService'
 import type { OnlineScrapeSummary } from './firestoreService'
 import type {
@@ -143,12 +157,15 @@ const roleLabels: Record<string, string> = {
 const routeLabels: Record<string, string> = {
   '/': 'Overview',
   '/student': 'Student portal',
-  '/assets': 'Assets',
+  '/registration': 'Asset Registration',
+  '/tracking': 'Asset Tracking',
+  '/assets': 'Asset Tracking',
+  '/allocation': 'Asset Allocation',
+  '/maintenance': 'Maintenance Management',
   '/inventory': 'Inventory',
   '/requests': 'Requests',
-  '/maintenance': 'Maintenance & Loss',
+  '/reports': 'Report Generation',
   '/locations': 'Locations & Units',
-  '/reports': 'Reports & Audits',
   '/activity': 'Activity log',
   '/admin': 'Admin panel',
 }
@@ -156,12 +173,14 @@ const routeLabels: Record<string, string> = {
 const routePaths: Record<string, string> = {
   Overview: '/',
   'Student portal': '/student',
-  Assets: '/assets',
+  'Asset Registration': '/registration',
+  'Asset Tracking': '/tracking',
+  'Asset Allocation': '/allocation',
+  'Maintenance Management': '/maintenance',
   Inventory: '/inventory',
   Requests: '/requests',
-  'Maintenance & Loss': '/maintenance',
+  'Report Generation': '/reports',
   'Locations & Units': '/locations',
-  'Reports & Audits': '/reports',
   'Activity log': '/activity',
   'Admin panel': '/admin',
 }
@@ -185,12 +204,14 @@ const STARTER_DEPARTMENT_CHOICES: Department[] = [
 interface PendingStudentDraft {
   fullName: string
   departmentId: string
+  role: 'student' | 'staff_member'
 }
 
 function App() {
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null)
   const [user, setUser] = useState<User | null>(null)
   const [needsOnboarding, setNeedsOnboarding] = useState(false)
+  const [needsEmailVerification, setNeedsEmailVerification] = useState(false)
   const [authLoading, setAuthLoading] = useState(true)
   const [authGateError, setAuthGateError] = useState('')
   const [onboardingDraft, setOnboardingDraft] = useState<PendingStudentDraft | null>(null)
@@ -201,6 +222,7 @@ function App() {
     if (!nextFbUser) {
       setUser(null)
       setNeedsOnboarding(false)
+      setNeedsEmailVerification(false)
       setAuthLoading(false)
       return
     }
@@ -208,6 +230,16 @@ function App() {
       const intent = sessionStorage.getItem(PORTAL_INTENT_KEY) as 'student' | 'admin' | null
       const emailLower = (nextFbUser.email || '').trim().toLowerCase()
       const isBootstrapped = emailLower === ADMIN_EMAIL
+
+      if (!isBootstrapped && !nextFbUser.emailVerified) {
+        setUser(null)
+        setNeedsOnboarding(false)
+        setNeedsEmailVerification(true)
+        setAuthLoading(false)
+        return
+      }
+      setNeedsEmailVerification(false)
+
       if (isBootstrapped) {
         await ensureAdminDocForBootstrappedUser(nextFbUser.uid)
       }
@@ -241,7 +273,7 @@ function App() {
           const liveDepts = await fetchDepartments()
           const matchedDept = liveDepts.find((d) => d.id === draft.departmentId) ?? null
           if (matchedDept || isBootstrapped) {
-            profile = await saveOnboardingProfile(nextFbUser, draft.fullName, matchedDept, 'student')
+            profile = await saveOnboardingProfile(nextFbUser, draft.fullName, matchedDept, draft.role)
           } else {
             setOnboardingDraft(draft)
           }
@@ -287,7 +319,7 @@ function App() {
     }
   }
 
-  async function handleAdminEmailSignIn(email: string, password: string) {
+  async function handleAdminEmailSignIn(email: string, password: string, mode: 'signin' | 'setup' = 'signin') {
     setAuthGateError('')
     const cleanEmail = email.trim().toLowerCase()
     if (cleanEmail !== ADMIN_EMAIL) {
@@ -296,7 +328,29 @@ function App() {
     sessionStorage.setItem(PORTAL_INTENT_KEY, 'admin')
     pendingDraftRef.current = null
     try {
-      await signInWithEmailAndPassword(auth, cleanEmail, password)
+      if (mode === 'setup') {
+        await createUserWithEmailAndPassword(auth, cleanEmail, password)
+      } else {
+        await signInWithEmailAndPassword(auth, cleanEmail, password)
+      }
+    } catch (err) {
+      sessionStorage.removeItem(PORTAL_INTENT_KEY)
+      throw err
+    }
+  }
+
+  async function handleAdminGoogleSignIn() {
+    setAuthGateError('')
+    sessionStorage.setItem(PORTAL_INTENT_KEY, 'admin')
+    pendingDraftRef.current = null
+    try {
+      const cred = await signInWithPopup(auth, googleProvider)
+      const signedEmail = (cred.user.email || '').trim().toLowerCase()
+      if (signedEmail !== ADMIN_EMAIL) {
+        sessionStorage.removeItem(PORTAL_INTENT_KEY)
+        await signOut(auth)
+        throw new Error(`Access denied. Only ${ADMIN_EMAIL} is authorized for Admin Console access.`)
+      }
     } catch (err) {
       sessionStorage.removeItem(PORTAL_INTENT_KEY)
       throw err
@@ -306,6 +360,7 @@ function App() {
   async function handleSignOut() {
     sessionStorage.removeItem(PORTAL_INTENT_KEY)
     setOnboardingDraft(null)
+    setNeedsEmailVerification(false)
     await signOut(auth)
   }
 
@@ -325,6 +380,17 @@ function App() {
         onClearExternalError={() => setAuthGateError('')}
         onStudentSignIn={handleStudentPortalSignIn}
         onAdminSignIn={handleAdminEmailSignIn}
+        onAdminGoogleSignIn={handleAdminGoogleSignIn}
+      />
+    )
+  }
+
+  if (needsEmailVerification) {
+    return (
+      <EmailVerificationGate
+        fbUser={fbUser}
+        onRefresh={() => void syncSignedInUser(auth.currentUser)}
+        onSignOut={handleSignOut}
       />
     )
   }
@@ -365,23 +431,112 @@ function App() {
   return <Workspace user={user} onSignOut={handleSignOut} onRefreshUser={() => void syncSignedInUser(fbUser)} />
 }
 
+function EmailVerificationGate({
+  fbUser,
+  onRefresh,
+  onSignOut,
+}: {
+  fbUser: FirebaseUser
+  onRefresh: () => void
+  onSignOut: () => Promise<void>
+}) {
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [error, setError] = useState('')
+
+  async function resendEmail() {
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      await sendEmailVerification(fbUser)
+      setNotice(`Verification link sent to ${fbUser.email}. Check your inbox and click refresh once verified.`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to send verification email right now.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function checkVerified() {
+    setBusy(true)
+    setError('')
+    try {
+      await fbUser.reload()
+      if (auth.currentUser?.emailVerified) {
+        onRefresh()
+      } else {
+        setError('Your email address is not verified yet. Open the link sent to your inbox first.')
+      }
+    } catch {
+      setError('Could not refresh verification status.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="boot-screen" style={{ padding: '24px' }}>
+      <div className="panel" style={{ maxWidth: '440px', padding: '28px', textAlign: 'center' }}>
+        <span className="table-icon" style={{ margin: '0 auto 12px', width: '44px', height: '44px' }}>
+          <MailCheck size={20} />
+        </span>
+        <h2 style={{ margin: '0 0 8px', fontFamily: 'Manrope, sans-serif', fontSize: '19px' }}>
+          Verify your email address
+        </h2>
+        <p className="muted" style={{ fontSize: '13px', marginBottom: '16px', lineHeight: 1.5 }}>
+          Security rules require a verified email before accessing departmental records. Signed in as{' '}
+          <b>{fbUser.email}</b>.
+        </p>
+        {notice && (
+          <div className="bootstrap-banner" style={{ marginBottom: '14px', textAlign: 'left', padding: '12px' }}>
+            <p style={{ margin: 0, fontSize: '12px' }}>{notice}</p>
+          </div>
+        )}
+        {error && (
+          <div className="form-error" style={{ marginBottom: '14px' }}>
+            {error}
+          </div>
+        )}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          <button type="button" className="button button-primary button-wide" disabled={busy} onClick={() => void checkVerified()}>
+            <RefreshCw size={15} /> {busy ? 'Checking…' : "I've verified — continue"}
+          </button>
+          <button type="button" className="button button-subtle button-wide" disabled={busy} onClick={() => void resendEmail()}>
+            Resend verification email
+          </button>
+          <button type="button" className="text-button" style={{ marginTop: '6px' }} onClick={() => void onSignOut()}>
+            Sign out & use another account
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function LoginPage({
   externalError,
   onClearExternalError,
   onStudentSignIn,
   onAdminSignIn,
+  onAdminGoogleSignIn,
 }: {
   externalError: string
   onClearExternalError: () => void
   onStudentSignIn: (studentDraft?: PendingStudentDraft) => Promise<void>
-  onAdminSignIn: (email: string, password: string) => Promise<void>
+  onAdminSignIn: (email: string, password: string, mode?: 'signin' | 'setup') => Promise<void>
+  onAdminGoogleSignIn: () => Promise<void>
 }) {
   const [portal, setPortal] = useState<'student' | 'admin'>('student')
   const [studentMode, setStudentMode] = useState<'login' | 'register'>('login')
   const [fullName, setFullName] = useState('')
   const [departmentId, setDepartmentId] = useState(STARTER_DEPARTMENT_CHOICES[0].id)
+  const [memberRole, setMemberRole] = useState<'student' | 'staff_member'>('student')
   const [adminEmail, setAdminEmail] = useState('')
   const [adminPassword, setAdminPassword] = useState('')
+  const [showAdminPassword, setShowAdminPassword] = useState(false)
+  const [adminSetupMode, setAdminSetupMode] = useState(false)
+  const [adminNotice, setAdminNotice] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -390,6 +545,7 @@ function LoginPage({
   function switchPortal(next: 'student' | 'admin') {
     setPortal(next)
     setError('')
+    setAdminNotice('')
     onClearExternalError()
   }
 
@@ -422,7 +578,7 @@ function LoginPage({
     setError('')
     onClearExternalError()
     if (fullName.trim().length < 2) {
-      setError('Enter your full name to create a student account.')
+      setError('Enter your full name to create your account.')
       return
     }
     setBusy(true)
@@ -430,13 +586,14 @@ function LoginPage({
       await onStudentSignIn({
         fullName: fullName.trim(),
         departmentId,
+        role: memberRole,
       })
     } catch (err) {
       const msg = err instanceof Error ? err.message : ''
       if (msg.includes('popup-closed-by-user')) {
         setError('Account creation was cancelled before completion.')
       } else {
-        setError('Unable to create your student account right now. Please allow popups and try again.')
+        setError('Unable to create your account right now. Please allow popups and try again.')
       }
     } finally {
       setBusy(false)
@@ -446,29 +603,79 @@ function LoginPage({
   async function handleAdminSubmit(event: FormEvent) {
     event.preventDefault()
     setError('')
+    setAdminNotice('')
     onClearExternalError()
+    if (adminSetupMode && adminPassword.length < 6) {
+      setError('Choose a password of at least 6 characters.')
+      return
+    }
     setBusy(true)
     try {
-      await onAdminSignIn(adminEmail, adminPassword)
+      await onAdminSignIn(adminEmail, adminPassword, adminSetupMode ? 'setup' : 'signin')
     } catch (err) {
       const code = (err as { code?: string })?.code || ''
       const msg = err instanceof Error ? err.message : ''
       if (code === 'auth/operation-not-allowed') {
         setError(
-          'Email/Password sign-in is not enabled in Firebase Authentication yet. Enable Email/Password under Authentication → Sign-in method and add the admin user in the Firebase Console.',
+          'Email/Password provider is not enabled in Firebase Authentication. You can sign in directly below using Google verification as the designated administrator.',
         )
-      } else if (
-        code === 'auth/invalid-credential' ||
-        code === 'auth/wrong-password' ||
-        code === 'auth/user-not-found'
-      ) {
+      } else if (code === 'auth/email-already-in-use') {
+        setAdminSetupMode(false)
+        setError('This administrator password account already exists. Sign in with your password or reset it below.')
+      } else if (code === 'auth/user-not-found') {
         setError(
-          'Invalid email or password. Ensure the designated administrator account has been added under Email/Password in Firebase Authentication.',
+          'No password account found for this admin email yet. Switch to "First-time password setup" or sign in with Google below.',
         )
+      } else if (code === 'auth/invalid-credential' || code === 'auth/wrong-password') {
+        setError('Invalid admin email or password. Use "Reset password" or Google verification below if needed.')
       } else if (code === 'auth/too-many-requests') {
         setError('Too many failed sign-in attempts. Please wait a moment and try again.')
       } else {
         setError(msg || 'Unable to verify administrator credentials.')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleAdminResetPassword() {
+    setError('')
+    setAdminNotice('')
+    onClearExternalError()
+    const clean = adminEmail.trim().toLowerCase()
+    if (clean !== ADMIN_EMAIL) {
+      setError(`Enter the designated administrator email (${ADMIN_EMAIL}) to receive a password reset link.`)
+      return
+    }
+    setBusy(true)
+    try {
+      await sendPasswordResetEmail(auth, clean)
+      setAdminNotice(`Password reset link sent to ${clean}. Check your inbox.`)
+    } catch (err) {
+      const code = (err as { code?: string })?.code || ''
+      if (code === 'auth/operation-not-allowed') {
+        setError('Email/Password reset is disabled. Use Google Admin Verification below.')
+      } else {
+        setError('Could not send password reset email right now.')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleAdminGoogle() {
+    setError('')
+    setAdminNotice('')
+    onClearExternalError()
+    setBusy(true)
+    try {
+      await onAdminGoogleSignIn()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : ''
+      if (msg.includes('popup-closed-by-user')) {
+        setError('Admin verification popup was closed before completion.')
+      } else {
+        setError(msg || 'Admin Google verification failed.')
       }
     } finally {
       setBusy(false)
@@ -487,7 +694,7 @@ function LoginPage({
         <div className="login-message">
           <div className="eyebrow">
             {portal === 'student'
-              ? 'LAGOS STATE UNIVERSITY · STUDENT PORTAL'
+              ? 'LAGOS STATE UNIVERSITY · STUDENT & STAFF PORTAL'
               : 'LAGOS STATE UNIVERSITY · ADMIN CONSOLE'}
           </div>
           <h1>
@@ -498,7 +705,7 @@ function LoginPage({
           <p>
             {portal === 'student'
               ? 'View equipment assigned to you across Ojo and Epe campuses, submit checkout or return requests, browse available lab supplies, and follow department activity.'
-              : 'One accountable system for LASU equipment custody, consumable reorder thresholds, approval queues, and audit-ready stock ledgers.'}
+              : 'One accountable system for LASU equipment registration, room tracking, allocation, maintenance work orders, and audit-ready reports.'}
           </p>
           <img
             src="/student.jpg"
@@ -524,7 +731,7 @@ function LoginPage({
               onClick={() => switchPortal('student')}
             >
               <GraduationCap size={15} />
-              <span>Student Portal</span>
+              <span>Student & Staff</span>
             </button>
             <button
               type="button"
@@ -540,12 +747,12 @@ function LoginPage({
 
           {portal === 'student' ? (
             <>
-              <span className="eyebrow">STUDENT ACCESS</span>
-              <h2>{studentMode === 'login' ? 'Student sign in' : 'Create student account'}</h2>
+              <span className="eyebrow">DEPARTMENTAL ACCESS</span>
+              <h2>{studentMode === 'login' ? 'Student & staff sign in' : 'Create member account'}</h2>
               <p className="muted">
                 {studentMode === 'login'
-                  ? 'Sign in to check your borrowed gear, follow request approvals, and view department activity.'
-                  : 'Register your student profile to request department equipment and track lab activities.'}
+                  ? 'Sign in with Google to check your borrowed gear, submit requests, and track department activity.'
+                  : 'Register your LASU profile to request department equipment and track lab activities.'}
               </p>
 
               <div className="login-subtabs" role="tablist" aria-label="Student authentication mode">
@@ -556,7 +763,7 @@ function LoginPage({
                   className={`login-subtab ${studentMode === 'login' ? 'login-subtab-active' : ''}`}
                   onClick={() => switchStudentMode('login')}
                 >
-                  Student sign in
+                  Sign in
                 </button>
                 <button
                   type="button"
@@ -598,7 +805,7 @@ function LoginPage({
                     disabled={busy}
                     onClick={() => void handleStudentSignIn()}
                   >
-                    {busy ? 'Signing in…' : 'Sign in as Student with Google'}
+                    {busy ? 'Signing in…' : 'Continue with Google'}
                     <ArrowUpRight size={17} />
                   </button>
 
@@ -609,7 +816,7 @@ function LoginPage({
                       className="text-button"
                       onClick={() => switchStudentMode('register')}
                     >
-                      Create student account
+                      Create member account
                     </button>
                   </div>
                 </>
@@ -620,10 +827,20 @@ function LoginPage({
                     <input
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
-                      placeholder="e.g. Alex Rivera"
+                      placeholder="e.g. Tunde Adebayo"
                       required
                       minLength={2}
                     />
+                  </label>
+                  <label>
+                    Role in department
+                    <select
+                      value={memberRole}
+                      onChange={(e) => setMemberRole(e.target.value as 'student' | 'staff_member')}
+                    >
+                      <option value="student">Student</option>
+                      <option value="staff_member">Staff / Lecturer</option>
+                    </select>
                   </label>
                   <label>
                     Academic department
@@ -643,7 +860,7 @@ function LoginPage({
                     className="button button-primary button-wide"
                     disabled={busy}
                   >
-                    {busy ? 'Creating account…' : 'Create student account with Google'}
+                    {busy ? 'Creating account…' : 'Create account with Google'}
                     <ArrowUpRight size={17} />
                   </button>
 
@@ -654,7 +871,7 @@ function LoginPage({
                       className="text-button"
                       onClick={() => switchStudentMode('login')}
                     >
-                      Student sign in
+                      Sign in
                     </button>
                   </div>
                 </form>
@@ -663,14 +880,22 @@ function LoginPage({
           ) : (
             <>
               <span className="eyebrow">RESTRICTED ADMINISTRATOR ACCESS</span>
-              <h2>Admin login</h2>
+              <h2>{adminSetupMode ? 'Create admin password' : 'Admin login'}</h2>
               <p className="muted">
-                Sign in with the designated administrator email and password to access the Admin panel.
+                {adminSetupMode
+                  ? 'Register a Firebase password for the designated administrator email.'
+                  : 'Sign in with the designated administrator email and password or verify with Google.'}
               </p>
 
               {displayError && (
                 <div className="form-error" role="alert" style={{ marginTop: '14px' }}>
                   {displayError}
+                </div>
+              )}
+
+              {adminNotice && (
+                <div className="bootstrap-banner" style={{ marginTop: '14px', padding: '12px' }}>
+                  <p style={{ margin: 0, fontSize: '12px' }}>{adminNotice}</p>
                 </div>
               )}
 
@@ -688,33 +913,84 @@ function LoginPage({
                 </label>
                 <label>
                   Password
-                  <input
-                    type="password"
-                    autoComplete="current-password"
-                    value={adminPassword}
-                    onChange={(e) => setAdminPassword(e.target.value)}
-                    placeholder="Enter admin password"
-                    required
-                  />
+                  <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                    <input
+                      type={showAdminPassword ? 'text' : 'password'}
+                      autoComplete={adminSetupMode ? 'new-password' : 'current-password'}
+                      value={adminPassword}
+                      onChange={(e) => setAdminPassword(e.target.value)}
+                      placeholder={adminSetupMode ? 'Choose password (min 6 chars)' : 'Enter admin password'}
+                      required
+                      style={{ width: '100%', paddingRight: '42px' }}
+                    />
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={showAdminPassword ? 'Hide password' : 'Show password'}
+                      onClick={() => setShowAdminPassword((s) => !s)}
+                      style={{ position: 'absolute', right: '6px', width: '32px', height: '32px' }}
+                    >
+                      {showAdminPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                    </button>
+                  </div>
                 </label>
                 <button
                   type="submit"
                   className="button button-primary button-wide"
                   disabled={busy}
                 >
-                  {busy ? 'Signing in…' : 'Sign in to Admin Panel'}
-                  <ArrowUpRight size={17} />
+                  <Lock size={15} />{' '}
+                  {busy
+                    ? 'Verifying…'
+                    : adminSetupMode
+                      ? 'Create admin password'
+                      : 'Sign in to Admin Panel'}
                 </button>
               </form>
 
+              <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginTop: '10px' }}>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => {
+                    setAdminSetupMode((m) => !m)
+                    setError('')
+                    setAdminNotice('')
+                  }}
+                >
+                  {adminSetupMode ? 'Back to password sign in' : 'First-time password setup'}
+                </button>
+                {!adminSetupMode && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    disabled={busy}
+                    onClick={() => void handleAdminResetPassword()}
+                  >
+                    Forgot password?
+                  </button>
+                )}
+              </div>
+
+              <div style={{ marginTop: '14px', paddingTop: '14px', borderTop: '1px solid #ecebf2' }}>
+                <button
+                  type="button"
+                  className="button button-subtle button-wide"
+                  disabled={busy}
+                  onClick={() => void handleAdminGoogle()}
+                >
+                  <ShieldCheck size={15} /> Verify as Admin with Google
+                </button>
+              </div>
+
               <div className="login-footer-switch">
-                Are you a student?{' '}
+                Are you a student or staff member?{' '}
                 <button
                   type="button"
                   className="text-button"
                   onClick={() => switchPortal('student')}
                 >
-                  Go to Student Portal login
+                  Go to Student & Staff Portal
                 </button>
               </div>
             </>
@@ -744,7 +1020,7 @@ function OnboardingPage({
   const [departments, setDepartments] = useState<Department[]>([])
   const [fullName, setFullName] = useState(initialDraft?.fullName || fbUser.displayName || '')
   const [departmentId, setDepartmentId] = useState(initialDraft?.departmentId || '')
-  const [accountRole, setAccountRole] = useState<'student' | 'staff_member'>('student')
+  const [accountRole, setAccountRole] = useState<'student' | 'staff_member'>(initialDraft?.role ?? 'student')
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [seeding, setSeeding] = useState(false)
@@ -815,7 +1091,7 @@ function OnboardingPage({
       setError('Enter your full name.')
       return
     }
-    if (!isBootstrappedAdmin && !departmentId) {
+    if (!isBootstrappedAdmin && departments.length > 0 && !departmentId) {
       setError('Select your department to continue.')
       return
     }
@@ -858,7 +1134,7 @@ function OnboardingPage({
       <section className="login-panel">
         <div className="login-card">
           <span className="eyebrow">PROFILE SETUP</span>
-          <h2>{isBootstrappedAdmin ? 'Complete admin setup' : 'Complete student profile'}</h2>
+          <h2>{isBootstrappedAdmin ? 'Complete admin setup' : 'Complete member profile'}</h2>
           <p className="muted">Confirm your display name and department assignment.</p>
 
           {isBootstrappedAdmin && !seeded && !loading && (
@@ -878,6 +1154,15 @@ function OnboardingPage({
             </div>
           )}
 
+          {!isBootstrappedAdmin && !loading && departments.length === 0 && (
+            <div className="bootstrap-banner" style={{ marginTop: '18px', marginBottom: '0' }}>
+              <div>
+                <h3>Departments pending initialization</h3>
+                <p>Your administrator has not seeded university units yet. You can enter now and get assigned once initialized.</p>
+              </div>
+            </div>
+          )}
+
           <form className="login-form" onSubmit={handleSubmit}>
             <label>
               Full name
@@ -892,13 +1177,17 @@ function OnboardingPage({
             <label>
               Department
               <select
-                value={departmentId}
+                value={departments.some((d) => d.id === departmentId) ? departmentId : ''}
                 onChange={(e) => setDepartmentId(e.target.value)}
-                required={!isBootstrappedAdmin}
+                required={!isBootstrappedAdmin && departments.length > 0}
                 disabled={loading}
               >
                 <option value="">
-                  {isBootstrappedAdmin ? 'University-wide super admin access' : 'Select department'}
+                  {isBootstrappedAdmin
+                    ? 'University-wide super admin access'
+                    : departments.length === 0
+                      ? 'Pending department assignment'
+                      : 'Select department'}
                 </option>
                 {departments.map((d) => (
                   <option key={d.id} value={d.id}>
@@ -959,7 +1248,16 @@ function Workspace({
   const setActive = useCallback((label: string) => navigate(routePaths[label] ?? '/'), [navigate])
 
   const [mobileMenu, setMobileMenu] = useState(false)
+  const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false)
   const [notificationsOpen, setNotificationsOpen] = useState(false)
+
+  function toggleSidebar() {
+    if (window.matchMedia('(max-width: 1080px)').matches) {
+      setMobileMenu((open) => !open)
+    } else {
+      setDesktopSidebarCollapsed((collapsed) => !collapsed)
+    }
+  }
 
   const [assets, setAssets] = useState<Asset[]>([])
   const [inventory, setInventory] = useState<InventoryItem[]>([])
@@ -987,6 +1285,7 @@ function Workspace({
   const [globalCustodyTarget, setGlobalCustodyTarget] = useState<{ asset: Asset; mode: CustodyMode } | null>(null)
   const [globalPrintAssets, setGlobalPrintAssets] = useState<Asset[] | null>(null)
   const [receiptState, setReceiptState] = useState<{ asset: Asset; actionLabel: string } | null>(null)
+  const [accountModalOpen, setAccountModalOpen] = useState(false)
 
   useEffect(() => {
     const intent = sessionStorage.getItem(PORTAL_INTENT_KEY)
@@ -1298,17 +1597,19 @@ function Workspace({
       items: [
         { label: 'Overview', icon: LayoutDashboard },
         { label: 'Student portal', icon: GraduationCap },
-        { label: 'Assets', icon: Tag },
+        { label: 'Asset Registration', icon: FilePlus2 },
+        { label: 'Asset Tracking', icon: Tag },
+        { label: 'Asset Allocation', icon: UserCheck },
+        { label: 'Maintenance Management', icon: Wrench },
         { label: 'Inventory', icon: Archive },
         { label: 'Requests', icon: ClipboardList },
-        { label: 'Maintenance & Loss', icon: Wrench },
       ],
     },
     {
       title: 'MANAGEMENT',
       items: [
+        { label: 'Report Generation', icon: FileBarChart2 },
         { label: 'Locations & Units', icon: MapPin },
-        { label: 'Reports & Audits', icon: FileBarChart2 },
         { label: 'Activity log', icon: Activity },
         { label: 'Admin panel', icon: ShieldCheck },
       ],
@@ -1338,13 +1639,21 @@ function Workspace({
   }
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${desktopSidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
       <aside className={`sidebar ${mobileMenu ? 'sidebar-open' : ''}`}>
         <div className="brand">
           <span className="brand-mark">
             <Boxes size={20} />
           </span>
           <span>unitrack</span>
+          <button
+            type="button"
+            className="icon-button mobile-sidebar-close"
+            onClick={() => setMobileMenu(false)}
+            aria-label="Close navigation menu"
+          >
+            <X size={18} />
+          </button>
         </div>
         <div className="department-card">
           <span className="department-icon">
@@ -1373,10 +1682,13 @@ function Workspace({
                   {label === 'Requests' && dashboard.pending_requests > 0 && (
                     <span className="nav-count">{dashboard.pending_requests}</span>
                   )}
+                  {label === 'Asset Allocation' && dashboard.overdue_assets > 0 && (
+                    <span className="nav-count">{dashboard.overdue_assets}</span>
+                  )}
                   {label === 'Inventory' && dashboard.low_stock_items > 0 && (
                     <span className="nav-count">{dashboard.low_stock_items}</span>
                   )}
-                  {label === 'Maintenance & Loss' &&
+                  {label === 'Maintenance Management' &&
                     dashboard.maintenance_assets + dashboard.damaged_assets + dashboard.missing_assets > 0 && (
                       <span className="nav-count">
                         {dashboard.maintenance_assets + dashboard.damaged_assets + dashboard.missing_assets}
@@ -1396,18 +1708,25 @@ function Workspace({
             <p>All custody changes, stock movements, and approvals are logged in real time.</p>
           </div>
           <div className="user-card">
-            <div className="avatar">
-              {user.fullName
-                .split(' ')
-                .map((part) => part[0])
-                .slice(0, 2)
-                .join('')
-                .toUpperCase()}
-            </div>
-            <span className="user-info">
-              <b>{user.fullName}</b>
-              <small>{roleLabels[user.role] ?? user.role}</small>
-            </span>
+            <button
+              type="button"
+              className="user-card-trigger"
+              onClick={() => setAccountModalOpen(true)}
+              title="Open account & security settings"
+            >
+              <div className="avatar">
+                {user.fullName
+                  .split(' ')
+                  .map((part) => part[0])
+                  .slice(0, 2)
+                  .join('')
+                  .toUpperCase()}
+              </div>
+              <span className="user-info">
+                <b>{user.fullName}</b>
+                <small>{roleLabels[user.role] ?? user.role}</small>
+              </span>
+            </button>
             <button aria-label="Sign out" className="icon-button" onClick={() => void onSignOut()}>
               <LogOut size={17} />
             </button>
@@ -1420,11 +1739,14 @@ function Workspace({
       <main className="main-area">
         <header className="topbar">
           <button
+            type="button"
             className="mobile-menu-button"
-            onClick={() => setMobileMenu(true)}
-            aria-label="Open menu"
+            onClick={toggleSidebar}
+            aria-label="Toggle navigation sidebar"
+            title="Toggle sidebar"
+            aria-expanded={!desktopSidebarCollapsed || mobileMenu}
           >
-            <Boxes size={20} />
+            <Menu size={20} />
           </button>
           <div className="breadcrumbs">
             <span>Workspace</span>
@@ -1463,7 +1785,7 @@ function Workspace({
                       onClick={() => {
                         setQuickLookup('')
                         setLookupFocusAsset(asset)
-                        setActive('Assets')
+                        setActive('Asset Tracking')
                       }}
                     >
                       <span className="lookup-item-main">
@@ -1568,7 +1890,7 @@ function Workspace({
                         onClick={() => {
                           setNotificationsOpen(false)
                           setAssetStatusFilter('overdue')
-                          navigate('/assets')
+                          navigate('/tracking')
                         }}
                       >
                         Overdue loans <ArrowUpRight size={13} />
@@ -1579,10 +1901,16 @@ function Workspace({
               )}
             </div>
             <div className="topbar-divider" />
-            <div className="topbar-user">
+            <button
+              type="button"
+              className="topbar-user topbar-user-btn"
+              onClick={() => setAccountModalOpen(true)}
+              title="Account & security"
+              aria-label="Open account and security settings"
+            >
               <div className="avatar avatar-small">{user.fullName.slice(0, 1).toUpperCase()}</div>
               <span>{user.fullName.split(' ')[0]}</span>
-            </div>
+            </button>
           </div>
         </header>
 
@@ -1620,24 +1948,26 @@ function Workspace({
 
           {active === 'Overview' && (
             <DashboardPage
+              user={user}
               greeting={greeting}
               data={dashboard}
               assets={assets}
               inventory={inventory}
               onNavigateSection={setActive}
               onOpenScan={() => setScanModalOpen(true)}
+              onRequestEquipment={(kind) => setStudentRequestDraft({ kind, subjectId: '' })}
               onInspectAsset={(asset) => {
                 setLookupFocusAsset(asset)
-                setActive('Assets')
+                setActive('Asset Tracking')
               }}
               onJumpLowStock={() => {
                 setInventoryFilter('low')
                 setActive('Inventory')
               }}
-              onJumpMaintenance={() => setActive('Maintenance & Loss')}
+              onJumpMaintenance={() => setActive('Maintenance Management')}
               onJumpOverdue={() => {
                 setAssetStatusFilter('overdue')
-                setActive('Assets')
+                setActive('Asset Tracking')
               }}
             />
           )}
@@ -1656,7 +1986,24 @@ function Workspace({
             />
           )}
 
-          {active === 'Assets' && (
+          {active === 'Asset Registration' && (
+            <AssetRegistrationPage
+              user={user}
+              assets={assets}
+              categories={categories}
+              locations={locations}
+              departments={departments}
+              onInspectAsset={(asset) => {
+                setLookupFocusAsset(asset)
+                setActive('Asset Tracking')
+              }}
+              onPrintTag={(asset) => setGlobalPrintAssets([asset])}
+              onOpenAllocation={(asset) => setGlobalCustodyTarget({ asset, mode: 'checkout' })}
+              onRefresh={() => void refreshReferences()}
+            />
+          )}
+
+          {active === 'Asset Tracking' && (
             <AssetsPage
               user={user}
               assets={assets}
@@ -1671,6 +2018,23 @@ function Workspace({
               onClearExternalFocus={() => setLookupFocusAsset(null)}
               onOpenScan={() => setScanModalOpen(true)}
               onOpenReceipt={(asset, actionLabel) => setReceiptState({ asset, actionLabel })}
+            />
+          )}
+
+          {active === 'Asset Allocation' && (
+            <AssetAllocationPage
+              user={user}
+              assets={assets}
+              locations={locations}
+              directoryUsers={directoryUsers}
+              requests={requests}
+              onInspectAsset={(asset) => {
+                setLookupFocusAsset(asset)
+                setActive('Asset Tracking')
+              }}
+              onOpenCustody={(asset, mode) => setGlobalCustodyTarget({ asset, mode })}
+              onOpenReceipt={(asset, actionLabel) => setReceiptState({ asset, actionLabel })}
+              onRefresh={() => void refreshReferences()}
             />
           )}
 
@@ -1700,7 +2064,7 @@ function Workspace({
             />
           )}
 
-          {active === 'Maintenance & Loss' && (
+          {active === 'Maintenance Management' && (
             <MaintenanceLossPage
               user={user}
               assets={assets}
@@ -1710,7 +2074,7 @@ function Workspace({
               activityLogs={activityLogs}
               onOpenAssetDetail={(asset) => {
                 setLookupFocusAsset(asset)
-                setActive('Assets')
+                setActive('Asset Tracking')
               }}
               onOpenCustody={(asset, mode) => setGlobalCustodyTarget({ asset, mode })}
               onRefresh={() => void refreshReferences()}
@@ -1727,13 +2091,13 @@ function Workspace({
               inventory={inventory}
               onInspectAsset={(asset) => {
                 setLookupFocusAsset(asset)
-                setActive('Assets')
+                setActive('Asset Tracking')
               }}
               onRefresh={() => void refreshReferences()}
             />
           )}
 
-          {active === 'Reports & Audits' && (
+          {active === 'Report Generation' && (
             <ReportsPage
               user={user}
               departments={departments}
@@ -1775,7 +2139,7 @@ function Workspace({
           onOpenDetail={(asset) => {
             setScanModalOpen(false)
             setLookupFocusAsset(asset)
-            setActive('Assets')
+            setActive('Asset Tracking')
           }}
           onOpenCustody={(asset, mode) => {
             setScanModalOpen(false)
@@ -1852,6 +2216,15 @@ function Workspace({
           }}
         />
       )}
+
+      {accountModalOpen && (
+        <ProfileSecurityModal
+          user={user}
+          onClose={() => setAccountModalOpen(false)}
+          onRefreshUser={onRefreshUser}
+          onSignOut={onSignOut}
+        />
+      )}
     </div>
   )
 }
@@ -1880,23 +2253,27 @@ function PageHeading({
 }
 
 function DashboardPage({
+  user,
   greeting,
   data,
   assets,
   inventory,
   onNavigateSection,
   onOpenScan,
+  onRequestEquipment,
   onInspectAsset,
   onJumpLowStock,
   onJumpMaintenance,
   onJumpOverdue,
 }: {
+  user: User
   greeting: string
   data: Dashboard
   assets: Asset[]
   inventory: InventoryItem[]
   onNavigateSection: (section: string) => void
   onOpenScan: () => void
+  onRequestEquipment: (kind: RequestKind) => void
   onInspectAsset: (asset: Asset) => void
   onJumpLowStock: () => void
   onJumpMaintenance: () => void
@@ -1940,6 +2317,7 @@ function DashboardPage({
   )
   const lowStockList = useMemo(() => inventory.filter((i) => i.isLowStock).slice(0, 5), [inventory])
   const auditCoveragePct = data.total_assets ? Math.round((data.audited_assets / data.total_assets) * 100) : 0
+  const canManageOperations = ['super_admin', 'departmental_admin', 'inventory_officer'].includes(user.role)
 
   const metrics = [
     {
@@ -1948,6 +2326,7 @@ function DashboardPage({
       icon: Tag,
       tone: 'violet',
       note: `${data.available_assets} available · $${data.total_asset_value.toLocaleString()} value`,
+      targetSection: 'Asset Tracking',
     },
     {
       label: 'Assigned assets',
@@ -1955,6 +2334,7 @@ function DashboardPage({
       icon: ArrowUpRight,
       tone: 'blue',
       note: data.overdue_assets > 0 ? `${data.overdue_assets} past due date` : 'Active custody checkouts',
+      targetSection: 'Asset Allocation',
     },
     {
       label: 'Stock items',
@@ -1962,6 +2342,7 @@ function DashboardPage({
       icon: Boxes,
       tone: 'green',
       note: `${data.low_stock_items} below reorder threshold`,
+      targetSection: 'Inventory',
     },
     {
       label: 'Pending requests',
@@ -1969,6 +2350,7 @@ function DashboardPage({
       icon: ClipboardList,
       tone: 'amber',
       note: `${auditCoveragePct}% physical audit verified`,
+      targetSection: 'Requests',
     },
   ]
 
@@ -1983,8 +2365,8 @@ function DashboardPage({
             <button type="button" className="button button-subtle" onClick={onOpenScan}>
               <QrCode size={16} /> Scan tag
             </button>
-            <button type="button" className="button button-subtle" onClick={() => onNavigateSection('Reports & Audits')}>
-              <FileBarChart2 size={16} /> Instant reports
+            <button type="button" className="button button-subtle" onClick={() => onNavigateSection('Report Generation')}>
+              <FileBarChart2 size={16} /> Generate report
             </button>
             <button className="button button-subtle" onClick={exportReport}>
               <ArrowDownRight size={16} /> Export CSV
@@ -1994,16 +2376,67 @@ function DashboardPage({
       />
 
       <section className="metric-grid">
-        {metrics.map(({ label, value, icon: Icon, tone, note }) => (
-          <article className="metric-card" key={label}>
+        {metrics.map(({ label, value, icon: Icon, tone, note, targetSection }) => (
+          <button
+            type="button"
+            className="metric-card metric-card-btn"
+            key={label}
+            onClick={() => onNavigateSection(targetSection)}
+          >
             <div className={`metric-icon ${tone}`}>
               <Icon size={18} />
             </div>
             <div className="metric-label">{label}</div>
             <div className="metric-value tabular-nums">{value}</div>
             <div className="metric-note">{note}</div>
-          </article>
+          </button>
         ))}
+      </section>
+
+      <section className="quick-actions-strip" aria-label="Quick workflow actions">
+        {canManageOperations ? (
+          <>
+            <button type="button" className="quick-action-btn" onClick={() => onNavigateSection('Asset Registration')}>
+              <FilePlus2 size={16} />
+              <span>Register asset</span>
+            </button>
+            <button type="button" className="quick-action-btn" onClick={() => onNavigateSection('Asset Allocation')}>
+              <UserCheck size={16} />
+              <span>Allocate equipment</span>
+            </button>
+            <button type="button" className="quick-action-btn" onClick={() => onNavigateSection('Maintenance Management')}>
+              <Wrench size={16} />
+              <span>Schedule maintenance</span>
+            </button>
+            <button type="button" className="quick-action-btn" onClick={() => onNavigateSection('Report Generation')}>
+              <FileBarChart2 size={16} />
+              <span>Generate report</span>
+            </button>
+          </>
+        ) : (
+          <>
+            {user.role !== 'auditor' && (
+              <>
+                <button type="button" className="quick-action-btn" onClick={() => onRequestEquipment('asset')}>
+                  <ClipboardList size={16} />
+                  <span>Request equipment</span>
+                </button>
+                <button type="button" className="quick-action-btn" onClick={() => onRequestEquipment('maintenance')}>
+                  <AlertTriangle size={16} />
+                  <span>Report damaged gear</span>
+                </button>
+              </>
+            )}
+            <button type="button" className="quick-action-btn" onClick={() => onNavigateSection('Student portal')}>
+              <GraduationCap size={16} />
+              <span>Open student portal</span>
+            </button>
+            <button type="button" className="quick-action-btn" onClick={() => onNavigateSection('Asset Tracking')}>
+              <Tag size={16} />
+              <span>Track campus assets</span>
+            </button>
+          </>
+        )}
       </section>
 
       <section className="alert-strip">
@@ -2193,6 +2626,7 @@ function AssetsPage({
   onOpenReceipt: (asset: Asset, actionLabel: string) => void
 }) {
   const [search, setSearch] = useState('')
+  const [departmentFilter, setDepartmentFilter] = useState('all')
   const [categoryFilter, setCategoryFilter] = useState('all')
   const [locationFilter, setLocationFilter] = useState('all')
   const [modal, setModal] = useState(false)
@@ -2201,9 +2635,26 @@ function AssetsPage({
   const [custodyTarget, setCustodyTarget] = useState<{ asset: Asset; mode: CustodyMode } | null>(null)
   const [printingAssets, setPrintingAssets] = useState<Asset[] | null>(null)
   const [quickRequest, setQuickRequest] = useState<{ asset: Asset; kind: 'return' | 'maintenance' } | null>(null)
+  const [verifyingId, setVerifyingId] = useState<string | null>(null)
+  const [auditError, setAuditError] = useState('')
+  const [auditNotice, setAuditNotice] = useState('')
 
   const canEdit = ['super_admin', 'departmental_admin', 'inventory_officer'].includes(user.role)
   const activeDetailAsset = selectedAsset ?? externalFocusAsset
+
+  async function handleQuickVerify(asset: Asset) {
+    setVerifyingId(asset.id)
+    setAuditError('')
+    setAuditNotice('')
+    try {
+      await verifyAssetInAudit(user, asset, 'verified')
+      setAuditNotice(`Verified ${asset.assetTag} at ${asset.locationName}.`)
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : 'Physical verification failed.')
+    } finally {
+      setVerifyingId(null)
+    }
+  }
 
   const shown = useMemo(
     () =>
@@ -2215,6 +2666,7 @@ function AssetsPage({
         } else if (statusFilter !== 'all' && asset.status !== statusFilter) {
           return false
         }
+        if (user.isAdmin && departmentFilter !== 'all' && asset.departmentId !== departmentFilter) return false
         if (categoryFilter !== 'all' && asset.categoryId !== categoryFilter) return false
         if (locationFilter !== 'all' && asset.locationId !== locationFilter) return false
         if (search.trim()) {
@@ -2223,7 +2675,7 @@ function AssetsPage({
         }
         return true
       }),
-    [assets, categoryFilter, locationFilter, search, statusFilter, user.uid],
+    [assets, categoryFilter, departmentFilter, locationFilter, search, statusFilter, user.isAdmin, user.uid],
   )
 
   const overdueCount = useMemo(
@@ -2263,9 +2715,9 @@ function AssetsPage({
   return (
     <>
       <PageHeading
-        eyebrow="ASSET REGISTER"
-        title="Assets"
-        description="Track equipment ownership, room location, custody due dates, physical audit dates, and printable barcode tags."
+        eyebrow="LIVE LOCATION & CUSTODY TRACKING"
+        title="Asset Tracking"
+        description="Track equipment ownership, room location, custody due dates, physical audit stamps, and printable barcode tags in real time."
         action={
           <>
             <button type="button" className="button button-subtle" onClick={onOpenScan}>
@@ -2326,6 +2778,21 @@ function AssetsPage({
               </button>
             ))}
           </div>
+          {user.isAdmin && departments.length > 0 && (
+            <select
+              className="filter-select"
+              aria-label="Filter by department"
+              value={departmentFilter}
+              onChange={(e) => setDepartmentFilter(e.target.value)}
+            >
+              <option value="all">All faculties & units</option>
+              {departments.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name}
+                </option>
+              ))}
+            </select>
+          )}
           <select
             className="filter-select"
             aria-label="Filter by category"
@@ -2355,6 +2822,9 @@ function AssetsPage({
         </div>
         <span className="result-count">{shown.length} records</span>
       </div>
+
+      {auditError && <div className="error-banner">{auditError}</div>}
+      {auditNotice && <div className="success-banner">{auditNotice}</div>}
 
       <div className="panel table-panel">
         <table>
@@ -2465,6 +2935,19 @@ function AssetsPage({
                           onClick={() => setQuickRequest({ asset, kind: 'return' })}
                         >
                           Return
+                        </button>
+                      )}
+                      {canEdit && (
+                        <button
+                          type="button"
+                          className={`button button-small ${asset.lastAuditedAt ? 'button-verified' : 'button-subtle'}`}
+                          disabled={verifyingId === asset.id}
+                          onClick={() => void handleQuickVerify(asset)}
+                          title="Verify physical presence in room"
+                          aria-label={`Verify ${asset.assetTag}`}
+                        >
+                          <ClipboardCheck size={13} />{' '}
+                          {verifyingId === asset.id ? 'Verifying…' : 'Verify'}
                         </button>
                       )}
                       <button
@@ -2969,13 +3452,19 @@ function RequestsPage({
   const [reviewNote, setReviewNote] = useState('')
   const [busyReview, setBusyReview] = useState(false)
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all')
+  const [kindFilter, setKindFilter] = useState<'all' | RequestKind>('all')
   const [error, setError] = useState('')
 
   const canReview = ['super_admin', 'departmental_admin', 'inventory_officer'].includes(user.role)
 
   const shown = useMemo(
-    () => requests.filter((r) => statusFilter === 'all' || r.status === statusFilter),
-    [requests, statusFilter],
+    () =>
+      requests.filter(
+        (r) =>
+          (statusFilter === 'all' || r.status === statusFilter) &&
+          (kindFilter === 'all' || r.kind === kindFilter),
+      ),
+    [kindFilter, requests, statusFilter],
   )
 
   async function confirmReview(event: FormEvent) {
@@ -3013,22 +3502,36 @@ function RequestsPage({
       {error && <div className="error-banner">{error}</div>}
 
       <div className="toolbar">
-        <div className="segmented" role="tablist" aria-label="Request status filter">
-          {[
-            { id: 'all', label: 'All' },
-            { id: 'pending', label: 'Pending' },
-            { id: 'approved', label: 'Approved' },
-            { id: 'rejected', label: 'Rejected' },
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              className={statusFilter === tab.id ? 'seg-active' : ''}
-              onClick={() => setStatusFilter(tab.id as typeof statusFilter)}
-            >
-              {tab.label}
-            </button>
-          ))}
+        <div className="toolbar-left">
+          <div className="segmented" role="tablist" aria-label="Request status filter">
+            {[
+              { id: 'all', label: 'All' },
+              { id: 'pending', label: 'Pending' },
+              { id: 'approved', label: 'Approved' },
+              { id: 'rejected', label: 'Rejected' },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                className={statusFilter === tab.id ? 'seg-active' : ''}
+                onClick={() => setStatusFilter(tab.id as typeof statusFilter)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <select
+            className="filter-select"
+            aria-label="Filter by request type"
+            value={kindFilter}
+            onChange={(e) => setKindFilter(e.target.value as typeof kindFilter)}
+          >
+            <option value="all">All request types</option>
+            <option value="asset">Asset checkout</option>
+            <option value="inventory">Consumable stock</option>
+            <option value="maintenance">Maintenance report</option>
+            <option value="return">Asset return</option>
+          </select>
         </div>
         <span className="result-count">{shown.length} requests</span>
       </div>
@@ -3046,28 +3549,44 @@ function RequestsPage({
             </tr>
           </thead>
           <tbody>
-            {shown.map((request) => (
-              <tr key={request.id}>
-                <td>
-                  <div className="entity-cell">
-                    <span className="table-icon table-icon-amber">
-                      <ClipboardList size={16} />
-                    </span>
-                    <span>
-                      <b>{request.subject}</b>
-                      <small>
-                        {request.kind} · {request.note || 'No requester note'}
-                        {request.reviewNote ? ` · Review: ${request.reviewNote}` : ''}
-                      </small>
-                    </span>
-                  </div>
-                </td>
-                <td className="tabular-nums">{request.quantity}</td>
-                <td>{request.requesterName}</td>
-                <td className="tabular-nums">{new Date(request.createdAt).toLocaleDateString()}</td>
-                <td>
-                  <StatusPill value={request.status} />
-                </td>
+            {shown.map((request) => {
+              const linkedAsset = request.assetId ? assets.find((a) => a.id === request.assetId) : null
+              const linkedStock = request.inventoryItemId
+                ? items.find((i) => i.id === request.inventoryItemId)
+                : null
+              const availabilityHint =
+                request.status === 'pending' && request.kind === 'asset'
+                  ? linkedAsset
+                    ? linkedAsset.status === 'available'
+                      ? 'Ready for checkout'
+                      : `Currently ${linkedAsset.status}`
+                    : 'Asset record pending'
+                  : request.status === 'pending' && request.kind === 'inventory' && linkedStock
+                    ? `${linkedStock.quantity} ${linkedStock.unit} in stock`
+                    : ''
+              return (
+                <tr key={request.id}>
+                  <td>
+                    <div className="entity-cell">
+                      <span className="table-icon table-icon-amber">
+                        <ClipboardList size={16} />
+                      </span>
+                      <span>
+                        <b>{request.subject}</b>
+                        <small>
+                          {request.kind} · {request.note || 'No requester note'}
+                          {availabilityHint ? ` · ${availabilityHint}` : ''}
+                          {request.reviewNote ? ` · Review: ${request.reviewNote}` : ''}
+                        </small>
+                      </span>
+                    </div>
+                  </td>
+                  <td className="tabular-nums">{request.quantity}</td>
+                  <td>{request.requesterName}</td>
+                  <td className="tabular-nums">{new Date(request.createdAt).toLocaleDateString()}</td>
+                  <td>
+                    <StatusPill value={request.status} />
+                  </td>
                 {canReview && (
                   <td>
                     {request.status === 'pending' ? (
@@ -3101,7 +3620,8 @@ function RequestsPage({
                   </td>
                 )}
               </tr>
-            ))}
+              )
+            })}
             {!shown.length && (
               <tr>
                 <td colSpan={canReview ? 6 : 5}>
@@ -4411,6 +4931,150 @@ function RequestModal({
           </button>
         </div>
       </form>
+    </Modal>
+  )
+}
+
+function ProfileSecurityModal({
+  user,
+  onClose,
+  onRefreshUser,
+  onSignOut,
+}: {
+  user: User
+  onClose: () => void
+  onRefreshUser: () => void
+  onSignOut: () => Promise<void>
+}) {
+  const [busyRefresh, setBusyRefresh] = useState(false)
+  const [busyReset, setBusyReset] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [error, setError] = useState('')
+
+  const fbUser = auth.currentUser
+  const isVerified = Boolean(fbUser?.emailVerified || user.isAdmin)
+  const providers = fbUser?.providerData.map((p) => p.providerId) ?? []
+  const hasPasswordProvider = providers.includes('password')
+
+  async function handleRefreshSession() {
+    setBusyRefresh(true)
+    setNotice('')
+    setError('')
+    try {
+      if (auth.currentUser) {
+        await auth.currentUser.reload()
+      }
+      onRefreshUser()
+      setNotice('Session and department profile refreshed.')
+    } catch {
+      setError('Could not refresh your active session. Please try again.')
+    } finally {
+      setBusyRefresh(false)
+    }
+  }
+
+  async function handleSendPasswordReset() {
+    if (!user.email) return
+    setBusyReset(true)
+    setNotice('')
+    setError('')
+    try {
+      await sendPasswordResetEmail(auth, user.email)
+      setNotice(`Password reset link sent to ${user.email}.`)
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not send password reset email right now.',
+      )
+    } finally {
+      setBusyReset(false)
+    }
+  }
+
+  return (
+    <Modal title="Account & Security" onClose={onClose}>
+      <div className="modal-form">
+        <div className="security-summary-card">
+          <div className="security-summary-top">
+            <div className="avatar">
+              {user.fullName
+                .split(' ')
+                .map((part) => part[0])
+                .slice(0, 2)
+                .join('')
+                .toUpperCase()}
+            </div>
+            <div className="security-summary-copy">
+              <b>{user.fullName}</b>
+              <span>{user.email}</span>
+            </div>
+            <span className={`stock-label ${isVerified ? 'stock-ok' : 'stock-low'}`}>
+              {isVerified ? 'Verified' : 'Unverified'}
+            </span>
+          </div>
+          <div className="security-grid">
+            <div>
+              <span>Role</span>
+              <b>{roleLabels[user.role] ?? user.role}</b>
+            </div>
+            <div>
+              <span>Department / Unit</span>
+              <b>{user.departmentName || 'University-wide access'}</b>
+            </div>
+            <div>
+              <span>Sign-in Method</span>
+              <b>
+                {providers.includes('google.com') && hasPasswordProvider
+                  ? 'Email & Google'
+                  : providers.includes('google.com')
+                    ? 'Google Account'
+                    : 'Email & Password'}
+              </b>
+            </div>
+            <div>
+              <span>Status</span>
+              <b>{user.isActive ? 'Active' : 'Suspended'}</b>
+            </div>
+          </div>
+        </div>
+
+        {notice && <div className="success-banner">{notice}</div>}
+        {error && <div className="form-error">{error}</div>}
+
+        <div className="modal-actions" style={{ justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+            <button
+              type="button"
+              className="button button-subtle"
+              disabled={busyRefresh}
+              onClick={() => void handleRefreshSession()}
+            >
+              <RefreshCw size={15} /> {busyRefresh ? 'Refreshing…' : 'Refresh session'}
+            </button>
+            {(hasPasswordProvider || user.isAdmin) && (
+              <button
+                type="button"
+                className="button button-subtle"
+                disabled={busyReset}
+                onClick={() => void handleSendPasswordReset()}
+              >
+                <Lock size={15} /> {busyReset ? 'Sending…' : 'Send password reset'}
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            className="button button-primary"
+            onClick={() => {
+              onClose()
+              void onSignOut()
+            }}
+          >
+            <LogOut size={15} /> Sign out
+          </button>
+        </div>
+      </div>
     </Modal>
   )
 }

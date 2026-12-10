@@ -20,6 +20,7 @@ import {
   flagAssetIncident,
   recoverMissingAsset,
   reviewRequest,
+  scheduleAssetMaintenance,
 } from '../firestoreService'
 import type {
   ActivityRecord,
@@ -56,9 +57,10 @@ export function MaintenanceLossPage({
   onOpenCustody: (asset: Asset, mode: CustodyMode) => void
   onRefresh: () => void
 }) {
-  const [tab, setTab] = useState<'queue' | 'requests' | 'custodians'>('queue')
+  const [tab, setTab] = useState<'queue' | 'workorders' | 'requests' | 'custodians'>('queue')
   const [queueFilter, setQueueFilter] = useState<'all' | 'damaged' | 'maintenance' | 'missing' | 'overdue'>('all')
   const [search, setSearch] = useState('')
+  const [scheduleOpen, setScheduleOpen] = useState(false)
   const [incidentOpen, setIncidentOpen] = useState(false)
   const [recoverTarget, setRecoverTarget] = useState<Asset | null>(null)
   const [disposeTarget, setDisposeTarget] = useState<Asset | null>(null)
@@ -121,6 +123,66 @@ export function MaintenanceLossPage({
     [activityLogs, assets, directoryUsers],
   )
 
+  const workOrders = useMemo(() => {
+    const entries: Array<{
+      id: string
+      asset: Asset
+      code: string
+      type: string
+      priority: string
+      technician: string
+      targetDate: string
+      estCost: string
+      summary: string
+      isActive: boolean
+    }> = []
+
+    for (const asset of assets) {
+      const lines = (asset.notes || '').split('\n').filter((line) => line.startsWith('[WO-'))
+      if (lines.length) {
+        for (let idx = 0; idx < lines.length; idx += 1) {
+          const line = lines[idx]
+          const closeIdx = line.indexOf(']')
+          const metaPart = closeIdx > 1 ? line.slice(1, closeIdx) : ''
+          const descPart = closeIdx > -1 ? line.slice(closeIdx + 1).trim() : line
+          const parts = metaPart.split('|').map((s) => s.trim())
+          const code = parts[0] || `WO-${asset.assetTag}`
+          const type = parts[1] || 'CORRECTIVE'
+          const priority = parts[2] || 'NORMAL'
+          const techPart = parts.find((p) => p.startsWith('Tech:'))?.replace('Tech:', '').trim() || 'Department Tech'
+          const duePart = parts.find((p) => p.startsWith('Due:'))?.replace('Due:', '').trim() || '—'
+          const estPart = parts.find((p) => p.startsWith('Est:'))?.replace('Est:', '').trim() || 'TBD'
+          entries.push({
+            id: `${asset.id}_${idx}`,
+            asset,
+            code,
+            type,
+            priority,
+            technician: techPart,
+            targetDate: duePart,
+            estCost: estPart,
+            summary: descPart || 'Scheduled equipment maintenance',
+            isActive: asset.status === 'maintenance' || asset.status === 'damaged',
+          })
+        }
+      } else if (asset.status === 'maintenance' || asset.status === 'damaged') {
+        entries.push({
+          id: `${asset.id}_active`,
+          asset,
+          code: `WO-${asset.assetTag}`,
+          type: asset.status === 'damaged' ? 'CORRECTIVE' : 'INSPECTION',
+          priority: asset.status === 'damaged' ? 'URGENT' : 'NORMAL',
+          technician: 'Department Technical Unit',
+          targetDate: 'Pending schedule',
+          estCost: 'TBD',
+          summary: asset.notes?.split('\n').slice(-1)[0] || `Equipment marked ${asset.status}`,
+          isActive: true,
+        })
+      }
+    }
+    return entries.sort((a, b) => Number(b.isActive) - Number(a.isActive))
+  }, [assets])
+
   async function quickStatusChange(
     asset: Asset,
     nextStatus: Extract<AssetStatus, 'missing' | 'damaged' | 'maintenance'>,
@@ -162,16 +224,19 @@ export function MaintenanceLossPage({
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">LOSS PREVENTION & REPAIRS</div>
-          <h1>Maintenance & Loss</h1>
+          <div className="eyebrow">MAINTENANCE, REPAIRS & LOSS CONTROL</div>
+          <h1>Maintenance Management</h1>
           <p>
-            Monitor damaged equipment, track ongoing repairs, investigate missing property, and enforce custodian accountability.
+            Schedule preventive or corrective work orders, monitor damaged equipment, investigate missing property, and track repair turnaround.
           </p>
         </div>
         {canEdit && (
           <div className="page-heading-actions">
-            <button type="button" className="button button-primary" onClick={() => setIncidentOpen(true)}>
-              <Plus size={16} /> Log damage / missing
+            <button type="button" className="button button-subtle" onClick={() => setIncidentOpen(true)}>
+              <AlertTriangle size={16} /> Log damage / missing
+            </button>
+            <button type="button" className="button button-primary" onClick={() => setScheduleOpen(true)}>
+              <Plus size={16} /> Schedule maintenance
             </button>
           </div>
         )}
@@ -225,13 +290,20 @@ export function MaintenanceLossPage({
 
       <div className="toolbar" style={{ marginTop: '18px' }}>
         <div className="toolbar-left">
-          <div className="segmented" role="tablist" aria-label="Maintenance & loss sections">
+          <div className="segmented" role="tablist" aria-label="Maintenance management sections">
             <button
               type="button"
               className={tab === 'queue' ? 'seg-active' : ''}
               onClick={() => setTab('queue')}
             >
               Triage queue ({attentionQueue.length})
+            </button>
+            <button
+              type="button"
+              className={tab === 'workorders' ? 'seg-active' : ''}
+              onClick={() => setTab('workorders')}
+            >
+              Work orders ({workOrders.length})
             </button>
             <button
               type="button"
@@ -456,6 +528,87 @@ export function MaintenanceLossPage({
         </>
       )}
 
+      {tab === 'workorders' && (
+        <div className="panel table-panel">
+          <table>
+            <thead>
+              <tr>
+                <th>WORK ORDER / ASSET</th>
+                <th>TYPE & PRIORITY</th>
+                <th>TECHNICIAN / VENDOR</th>
+                <th>TARGET & EST. COST</th>
+                <th>SCOPE</th>
+                <th>STATE</th>
+                {canEdit && <th />}
+              </tr>
+            </thead>
+            <tbody>
+              {workOrders.map((wo) => (
+                <tr
+                  key={wo.id}
+                  className="clickable-row"
+                  onClick={() => onOpenAssetDetail(wo.asset)}
+                >
+                  <td>
+                    <div className="entity-cell">
+                      <span className="table-icon table-icon-amber">
+                        <Wrench size={15} />
+                      </span>
+                      <span>
+                        <b className="mono">{wo.code}</b>
+                        <small>{wo.asset.name} ({wo.asset.assetTag})</small>
+                      </span>
+                    </div>
+                  </td>
+                  <td>
+                    <b>{wo.type}</b>
+                    <small style={{ display: 'block', color: wo.priority === 'URGENT' ? '#dc2626' : '#7a798a' }}>
+                      Priority: {wo.priority}
+                    </small>
+                  </td>
+                  <td>{wo.technician}</td>
+                  <td className="tabular-nums">
+                    <b>{wo.targetDate}</b>
+                    <small style={{ display: 'block', color: '#7a798a' }}>Est: {wo.estCost}</small>
+                  </td>
+                  <td style={{ whiteSpace: 'normal', maxWidth: '260px' }}>{wo.summary}</td>
+                  <td>
+                    <span className={`status-pill status-${wo.isActive ? wo.asset.status : 'available'}`}>
+                      {wo.isActive ? wo.asset.status : 'completed'}
+                    </span>
+                  </td>
+                  {canEdit && (
+                    <td onClick={(e) => e.stopPropagation()}>
+                      {wo.isActive ? (
+                        <button
+                          type="button"
+                          className="button button-primary button-small"
+                          onClick={() => onOpenCustody(wo.asset, 'service')}
+                        >
+                          <CheckCircle2 size={13} /> Complete repair
+                        </button>
+                      ) : (
+                        <span className="muted">Closed</span>
+                      )}
+                    </td>
+                  )}
+                </tr>
+              ))}
+              {!workOrders.length && (
+                <tr>
+                  <td colSpan={canEdit ? 7 : 6}>
+                    <div className="empty-state">
+                      <Wrench size={20} />
+                      <p>No maintenance work orders logged yet. Click &ldquo;Schedule maintenance&rdquo; to create one.</p>
+                    </div>
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {tab === 'requests' && (
         <div className="panel table-panel">
           <table>
@@ -603,6 +756,19 @@ export function MaintenanceLossPage({
             </tbody>
           </table>
         </div>
+      )}
+
+      {scheduleOpen && (
+        <ScheduleMaintenanceModal
+          user={user}
+          assets={assets.filter((a) => a.status !== 'disposed')}
+          onClose={() => setScheduleOpen(false)}
+          onSaved={() => {
+            setScheduleOpen(false)
+            setTab('workorders')
+            onRefresh()
+          }}
+        />
       )}
 
       {incidentOpen && (
@@ -931,3 +1097,168 @@ function DisposeAssetModal({
     </div>
   )
 }
+
+function ScheduleMaintenanceModal({
+  user,
+  assets,
+  onClose,
+  onSaved,
+}: {
+  user: User
+  assets: Asset[]
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const [assetId, setAssetId] = useState(
+    () => assets.find((a) => a.status === 'damaged')?.id ?? assets[0]?.id ?? '',
+  )
+  const [workOrderCode, setWorkOrderCode] = useState(
+    () => `WO-${new Date().getFullYear()}-${String(Math.floor(100 + Math.random() * 899))}`,
+  )
+  const [maintenanceType, setMaintenanceType] = useState<
+    'preventive' | 'corrective' | 'calibration' | 'upgrade'
+  >('corrective')
+  const [priority, setPriority] = useState<'urgent' | 'normal' | 'routine'>('normal')
+  const [technician, setTechnician] = useState('')
+  const [targetDate, setTargetDate] = useState(
+    () => new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10),
+  )
+  const [estimatedCost, setEstimatedCost] = useState('')
+  const [notes, setNotes] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    const target = assets.find((a) => a.id === assetId)
+    if (!target) {
+      setError('Select equipment to schedule maintenance.')
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      await scheduleAssetMaintenance(user, target, {
+        workOrderCode,
+        maintenanceType,
+        priority,
+        technician,
+        targetDate,
+        estimatedCost: estimatedCost.trim() !== '' ? Number(estimatedCost) : null,
+        notes,
+      })
+      onSaved()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not schedule maintenance work order.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}>
+      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="sched-maint-title">
+        <div className="modal-heading">
+          <h2 id="sched-maint-title">Schedule maintenance work order</h2>
+          <button className="icon-button" onClick={onClose} aria-label="Close dialog">
+            <X size={19} />
+          </button>
+        </div>
+        <form className="modal-form" onSubmit={(e) => void submit(e)}>
+          <div className="form-grid">
+            <label className="field">
+              Equipment
+              <select required value={assetId} onChange={(e) => setAssetId(e.target.value)}>
+                {assets.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.assetTag} · {a.name} ({a.status})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              Work order code
+              <input
+                required
+                className="mono"
+                value={workOrderCode}
+                onChange={(e) => setWorkOrderCode(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              Maintenance type
+              <select
+                value={maintenanceType}
+                onChange={(e) => setMaintenanceType(e.target.value as typeof maintenanceType)}
+              >
+                <option value="corrective">Corrective repair</option>
+                <option value="preventive">Preventive inspection</option>
+                <option value="calibration">Calibration & testing</option>
+                <option value="upgrade">Hardware / firmware upgrade</option>
+              </select>
+            </label>
+            <label className="field">
+              Priority
+              <select
+                value={priority}
+                onChange={(e) => setPriority(e.target.value as typeof priority)}
+              >
+                <option value="urgent">Urgent</option>
+                <option value="normal">Normal</option>
+                <option value="routine">Routine</option>
+              </select>
+            </label>
+            <label className="field">
+              Assigned technician / vendor
+              <input
+                value={technician}
+                onChange={(e) => setTechnician(e.target.value)}
+                placeholder="e.g. LASU DICT Hardware Lab"
+              />
+            </label>
+            <label className="field">
+              Target completion date
+              <input
+                type="date"
+                value={targetDate}
+                onChange={(e) => setTargetDate(e.target.value)}
+              />
+            </label>
+          </div>
+          <label className="field">
+            Estimated repair cost (USD, optional)
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              value={estimatedCost}
+              onChange={(e) => setEstimatedCost(e.target.value)}
+              placeholder="0.00"
+            />
+          </label>
+          <label className="field">
+            Maintenance scope / parts needed
+            <textarea
+              required
+              minLength={3}
+              rows={3}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g. Replace optical sensor lamp and run full diagnostic test"
+            />
+          </label>
+          {error && <div className="form-error">{error}</div>}
+          <div className="modal-actions">
+            <button type="button" className="button button-subtle" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="button button-primary" disabled={busy || !assets.length}>
+              {busy ? 'Scheduling…' : 'Create work order'}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+  )
+}
+

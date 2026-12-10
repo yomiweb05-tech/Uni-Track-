@@ -2,6 +2,8 @@ import {
   ArrowDownRight,
   FileText,
   Printer,
+  RotateCcw,
+  Search,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import type {
@@ -66,21 +68,55 @@ export function ReportsPage({
 }) {
   const [reportKind, setReportKind] = useState<ReportKind>('executive')
   const [deptFilter, setDeptFilter] = useState<string>(user.isAdmin ? 'all' : user.departmentId)
+  const [statusFilter, setStatusFilter] = useState<string>('all')
+  const [search, setSearch] = useState('')
+  const [dateFrom, setDateFrom] = useState('')
+  const [dateTo, setDateTo] = useState('')
   const [generatedAt] = useState(() =>
     new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date()),
   )
 
-  const scopedAssets = useMemo(
-    () => (deptFilter === 'all' ? assets : assets.filter((a) => a.departmentId === deptFilter)),
-    [assets, deptFilter],
-  )
-  const scopedInventory = useMemo(
-    () => (deptFilter === 'all' ? inventory : inventory.filter((i) => i.departmentId === deptFilter)),
-    [deptFilter, inventory],
-  )
+  const scopedAssets = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return assets.filter((a) => {
+      if (deptFilter !== 'all' && a.departmentId !== deptFilter) return false
+      if (statusFilter === 'overdue') {
+        if (!getDueState(a.status, a.dueDate).isOverdue) return false
+      } else if (statusFilter !== 'all' && a.status !== statusFilter) {
+        return false
+      }
+      const refDate = (a.purchaseDate || a.createdAt || '').slice(0, 10)
+      if (dateFrom && refDate && refDate < dateFrom) return false
+      if (dateTo && refDate && refDate > dateTo) return false
+      if (q) {
+        const hay = `${a.assetTag} ${a.name} ${a.locationName} ${a.assignedToName ?? ''} ${a.categoryName}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [assets, dateFrom, dateTo, deptFilter, search, statusFilter])
+
+  const scopedInventory = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return inventory.filter((i) => {
+      if (deptFilter !== 'all' && i.departmentId !== deptFilter) return false
+      if (q && !`${i.sku} ${i.name} ${i.locationName} ${i.supplier}`.toLowerCase().includes(q)) {
+        return false
+      }
+      return true
+    })
+  }, [deptFilter, inventory, search])
+
   const scopedLogs = useMemo(
-    () => (deptFilter === 'all' ? activityLogs : activityLogs.filter((l) => l.departmentId === deptFilter)),
-    [activityLogs, deptFilter],
+    () =>
+      activityLogs.filter((l) => {
+        if (deptFilter !== 'all' && l.departmentId !== deptFilter) return false
+        const logDate = l.createdAt.slice(0, 10)
+        if (dateFrom && logDate < dateFrom) return false
+        if (dateTo && logDate > dateTo) return false
+        return true
+      }),
+    [activityLogs, dateFrom, dateTo, deptFilter],
   )
   const scopedUsers = useMemo(
     () =>
@@ -273,10 +309,10 @@ export function ReportsPage({
     <>
       <div className="page-heading no-print">
         <div>
-          <div className="eyebrow">INSTITUTIONAL REPORTING</div>
-          <h1>Reports & Audits</h1>
+          <div className="eyebrow">INSTITUTIONAL REPORT GENERATOR</div>
+          <h1>Report Generation</h1>
           <p>
-            Generate ready-to-submit departmental asset registers, loss-risk summaries, stock valuations, and accountability dossiers in one click.
+            Configure department, status, and date-range parameters to generate audit-ready asset registers, allocation ledgers, maintenance reports, and stock valuations.
           </p>
         </div>
         <div className="page-heading-actions">
@@ -299,7 +335,7 @@ export function ReportsPage({
                 className={reportKind === tpl.id ? 'seg-active' : ''}
                 onClick={() => setReportKind(tpl.id)}
               >
-                {tpl.label.split(' ')[0]} {tpl.id === 'executive' ? 'Register' : tpl.id === 'custody' ? 'Custody & Loss' : tpl.id === 'maintenance' ? 'Repairs' : tpl.id === 'inventory' ? 'Stock' : 'Accountability'}
+                {tpl.label.split(' ')[0]} {tpl.id === 'executive' ? 'Register' : tpl.id === 'custody' ? 'Allocation & Loss' : tpl.id === 'maintenance' ? 'Repairs' : tpl.id === 'inventory' ? 'Stock' : 'Accountability'}
               </button>
             ))}
           </div>
@@ -318,6 +354,63 @@ export function ReportsPage({
                 </option>
               ))}
             </select>
+          )}
+
+          <select
+            className="filter-select"
+            aria-label="Filter report by asset status"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+          >
+            <option value="all">All statuses</option>
+            <option value="available">Available</option>
+            <option value="assigned">Allocated / Assigned</option>
+            <option value="overdue">Overdue returns</option>
+            <option value="maintenance">In maintenance</option>
+            <option value="damaged">Damaged</option>
+            <option value="missing">Missing</option>
+          </select>
+
+          <div className="search-field">
+            <Search size={15} />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter tag, model, room, custodian"
+            />
+          </div>
+
+          <input
+            type="date"
+            aria-label="Report start date"
+            className="filter-select"
+            value={dateFrom}
+            onChange={(e) => setDateFrom(e.target.value)}
+            title="From date"
+          />
+          <input
+            type="date"
+            aria-label="Report end date"
+            className="filter-select"
+            value={dateTo}
+            onChange={(e) => setDateTo(e.target.value)}
+            title="To date"
+          />
+
+          {(search || statusFilter !== 'all' || dateFrom || dateTo || (user.isAdmin && deptFilter !== 'all')) && (
+            <button
+              type="button"
+              className="button button-subtle button-small"
+              onClick={() => {
+                setSearch('')
+                setStatusFilter('all')
+                setDateFrom('')
+                setDateTo('')
+                if (user.isAdmin) setDeptFilter('all')
+              }}
+            >
+              <RotateCcw size={13} /> Reset
+            </button>
           )}
         </div>
       </div>

@@ -915,6 +915,7 @@ async function startServer() {
   })
 
   app.post('/api/scrape-university-assets', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store')
     const authResult = await verifyAdminBearerToken(req.headers.authorization)
     if (!authResult.ok) {
       res.status(403).json({

@@ -1292,29 +1292,39 @@ export async function createAsset(
     serialNumber: string | null
     notes: string
   },
-): Promise<void> {
+): Promise<Asset> {
   const id = makeDocId('asset')
   const tag = clampStr(payload.assetTag, 64)
   const name = clampStr(payload.name, 180)
+  const categoryName = clampStr(payload.categoryName, 100)
+  const locationName = clampStr(payload.locationName, 120)
+  const purchaseDate = clampNullableStr(payload.purchaseDate, 32)
+  const purchaseCost =
+    payload.purchaseCost !== null && !Number.isNaN(payload.purchaseCost)
+      ? Math.max(0, payload.purchaseCost)
+      : null
+  const warrantyExpiry = clampNullableStr(payload.warrantyExpiry, 32)
+  const serialNumber = clampNullableStr(payload.serialNumber, 120)
+  const notes = clampStr(payload.notes, 2000)
   const batch = writeBatch(db)
 
   batch.set(doc(db, 'assets', id), {
     assetTag: tag,
     name,
     categoryId: payload.categoryId,
-    categoryName: clampStr(payload.categoryName, 100),
+    categoryName,
     locationId: payload.locationId,
-    locationName: clampStr(payload.locationName, 120),
+    locationName,
     departmentId: payload.departmentId,
     status: 'available',
     condition: payload.condition,
     assignedToId: null,
     assignedToName: null,
-    purchaseDate: clampNullableStr(payload.purchaseDate, 32),
-    purchaseCost: payload.purchaseCost !== null && !Number.isNaN(payload.purchaseCost) ? Math.max(0, payload.purchaseCost) : null,
-    warrantyExpiry: clampNullableStr(payload.warrantyExpiry, 32),
-    serialNumber: clampNullableStr(payload.serialNumber, 120),
-    notes: clampStr(payload.notes, 2000),
+    purchaseDate,
+    purchaseCost,
+    warrantyExpiry,
+    serialNumber,
+    notes,
     dueDate: null,
     lastAuditedAt: null,
     lastAuditedBy: null,
@@ -1338,6 +1348,33 @@ export async function createAsset(
     await batch.commit()
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `assets/${id}`)
+  }
+
+  const nowIso = new Date().toISOString()
+  return {
+    id,
+    assetTag: tag,
+    name,
+    categoryId: payload.categoryId,
+    categoryName,
+    locationId: payload.locationId,
+    locationName,
+    departmentId: payload.departmentId,
+    status: 'available',
+    condition: payload.condition,
+    assignedToId: null,
+    assignedToName: null,
+    purchaseDate,
+    purchaseCost,
+    warrantyExpiry,
+    serialNumber,
+    notes,
+    dueDate: null,
+    lastAuditedAt: null,
+    lastAuditedBy: null,
+    createdBy: actor.uid,
+    createdAt: nowIso,
+    updatedAt: nowIso,
   }
 }
 
@@ -1760,6 +1797,116 @@ export async function recoverMissingAsset(
     entityId: asset.id,
     details: clampStr(
       `Recovered missing asset ${asset.assetTag} in ${cleanLocationName} (${payload.condition}) — ${cleanNote}`,
+      320,
+    ),
+    createdAt: serverTimestamp(),
+  })
+
+  try {
+    await batch.commit()
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `assets/${asset.id}`)
+  }
+}
+
+export async function reallocateAsset(
+  actor: User,
+  asset: Asset,
+  payload: {
+    custodianId: string
+    custodianName: string
+    dueDate: string | null
+    locationId: string
+    locationName: string
+    note: string
+  },
+): Promise<void> {
+  const cleanDue = clampNullableStr(payload.dueDate, 32)
+  const cleanLocName = clampStr(payload.locationName, 120)
+  const cleanCustodian = clampStr(payload.custodianName, 120)
+  const cleanNote = clampStr(payload.note, 300)
+  const today = new Date().toISOString().slice(0, 10)
+  const prior = asset.assignedToName ? `from ${asset.assignedToName} ` : ''
+  const entry = `[Allocated ${today}] Assigned ${prior}to ${cleanCustodian} in ${cleanLocName}${cleanDue ? ` (due ${cleanDue})` : ''}${cleanNote ? `: ${cleanNote}` : ''}`
+  const mergedNotes = clampStr(asset.notes ? `${asset.notes}\n${entry}` : entry, 2000)
+
+  const batch = writeBatch(db)
+  batch.update(doc(db, 'assets', asset.id), {
+    status: 'assigned',
+    assignedToId: payload.custodianId,
+    assignedToName: cleanCustodian,
+    dueDate: cleanDue,
+    locationId: payload.locationId,
+    locationName: cleanLocName,
+    lastAuditedAt: today,
+    lastAuditedBy: clampStr(actor.fullName, 120),
+    notes: mergedNotes,
+    updatedAt: serverTimestamp(),
+  })
+  batch.set(doc(db, 'activityLogs', makeDocId('log')), {
+    actorId: actor.uid,
+    actorName: clampStr(actor.fullName, 120),
+    departmentId: asset.departmentId,
+    action: 'asset.reallocated',
+    entityType: 'asset',
+    entityId: asset.id,
+    details: clampStr(
+      `Allocated ${asset.assetTag} to ${cleanCustodian} (${cleanLocName})${cleanDue ? ` · due ${cleanDue}` : ''}`,
+      320,
+    ),
+    createdAt: serverTimestamp(),
+  })
+
+  try {
+    await batch.commit()
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `assets/${asset.id}`)
+  }
+}
+
+export async function scheduleAssetMaintenance(
+  actor: User,
+  asset: Asset,
+  payload: {
+    workOrderCode: string
+    maintenanceType: 'preventive' | 'corrective' | 'calibration' | 'upgrade'
+    priority: 'urgent' | 'normal' | 'routine'
+    technician: string
+    targetDate: string
+    estimatedCost: number | null
+    notes: string
+  },
+): Promise<void> {
+  const cleanNotes = clampStr(payload.notes, 350)
+  if (cleanNotes.length < 3) {
+    throw new Error('Describe the maintenance scope or fault (at least 3 characters).')
+  }
+  const cleanTech = clampStr(payload.technician || 'Department Technical Unit', 100)
+  const cleanTarget = clampStr(payload.targetDate || new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10), 32)
+  const cleanCode = clampStr(payload.workOrderCode || `WO-${Date.now().toString().slice(-5)}`, 32)
+  const costText =
+    payload.estimatedCost !== null && !Number.isNaN(payload.estimatedCost) && payload.estimatedCost > 0
+      ? `$${payload.estimatedCost.toFixed(0)}`
+      : 'TBD'
+  const today = new Date().toISOString().slice(0, 10)
+  const woLine = `[${cleanCode} | ${payload.maintenanceType.toUpperCase()} | ${payload.priority.toUpperCase()} | Tech: ${cleanTech} | Due: ${cleanTarget} | Est: ${costText} | ${today}] ${cleanNotes}`
+  const mergedNotes = clampStr(asset.notes ? `${asset.notes}\n${woLine}` : woLine, 2000)
+
+  const batch = writeBatch(db)
+  batch.update(doc(db, 'assets', asset.id), {
+    status: 'maintenance',
+    notes: mergedNotes,
+    updatedAt: serverTimestamp(),
+  })
+  batch.set(doc(db, 'activityLogs', makeDocId('log')), {
+    actorId: actor.uid,
+    actorName: clampStr(actor.fullName, 120),
+    departmentId: asset.departmentId,
+    action: 'maintenance.scheduled',
+    entityType: 'asset',
+    entityId: asset.id,
+    details: clampStr(
+      `${cleanCode} (${payload.maintenanceType}/${payload.priority}) for ${asset.assetTag} · Tech: ${cleanTech} · Target: ${cleanTarget}`,
       320,
     ),
     createdAt: serverTimestamp(),
